@@ -3,3 +3,7 @@ def calculate_sum(a, b):
     result = a + b
 
 print(calculate_sum(2, 3))
+
+def hello():
+    print("Hello from DeepSeek")
+
