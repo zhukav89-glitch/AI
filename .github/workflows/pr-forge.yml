@@ -22,6 +22,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
       - name: Run PR Forge
         uses: shubhransh-gupta/pr-forge@3b40707f599d8145970b7aeef7aa7cc0a39a5504
         with:
