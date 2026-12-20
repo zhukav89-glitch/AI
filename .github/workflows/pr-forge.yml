@@ -1,1 +1,25 @@
+name: PR Forge Autonomous Implementation
 
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  forge:
+    if: |
+      github.actor != 'github-actions[bot]' && (
+        contains(github.event.comment.body, '/forge') ||
+        contains(github.event.comment.body, '/pr-forge')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: shubhransh-gupta/pr-forge@v1
+        with:
+          api-key: ${{ secrets.DEEPSEEK_API_KEY }}
