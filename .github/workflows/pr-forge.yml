@@ -7,10 +7,11 @@ on:
 jobs:
   forge:
     if: |
-      github.actor != 'github-actions[bot]' && (
-        contains(github.event.comment.body, '/forge') ||
-        contains(github.event.comment.body, '/pr-forge')
-      )
+      github.actor != 'github-actions[bot]' &&
+      contains(github.event.comment.body, '/forge') &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -20,6 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: shubhransh-gupta/pr-forge@v1
+
+      - name: Run PR Forge
+        uses: shubhransh-gupta/pr-forge@3b40707f599d8145970b7aeef7aa7cc0a39a5504
         with:
           api-key: ${{ secrets.DEEPSEEK_API_KEY }}
+          provider: deepseek
+          github-token: ${{ secrets.GITHUB_TOKEN }}
