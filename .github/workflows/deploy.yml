@@ -1,1 +1,25 @@
+name: Deploy to Reg.ru VPS
 
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            cd /root/AI
+            git pull origin main
+            # добавьте здесь команды перезапуска вашего приложения, например:
+            # systemctl restart my-app
+            # или pm2 restart my-app
