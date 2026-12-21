@@ -2,3 +2,10 @@
 .qwen/
 # GitHub App credentials
 gha-creds-*.json
+
+# Python bytecode and runtime data
+__pycache__/
+*.py[cod]
+.venv/
+ocr_env/
+storage/

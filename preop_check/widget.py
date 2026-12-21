@@ -1,19 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Виджет «ПреОпКонтроль» для встраивания на gurupm.ru/preop-audit/."""
+"""Виджет «ПреОпКонтроль» для встраивания на gurupm.ru/preop-audit/.
+
+Виджет встраивает само приложение (отдельный HTTPS-сервис), а не страницу
+gurupm.ru/preop-audit/ саму в себя. Адрес можно переопределить переменной
+окружения PREOP_AUDIT_URL, например при смене домена.
+"""
+import html
 import os
 
-AUDIT_URL = os.getenv("PREOP_AUDIT_URL", "https://gurupm.ru/preop-audit/")
+DEFAULT_AUDIT_URL = "https://89-108-113-189.sslip.io/"
+AUDIT_URL = os.getenv("PREOP_AUDIT_URL", DEFAULT_AUDIT_URL)
 AUDIT_IFRAME_TITLE = "ПреОпКонтроль — проверка предоперационного обследования"
 
 
 def widget_html(base_url: str = AUDIT_URL, auto_open: bool = True) -> str:
     """HTML-вставка для страницы gurupm.ru/preop-audit/ (кнопка + iframe)."""
     open_js = "true" if auto_open else "false"
-    return f"""<div data-preop-widget="{base_url}">
+    safe_url = html.escape(base_url, quote=True)
+    return f"""<div data-preop-widget="{safe_url}">
   <button type="button" class="preop-open" style="padding:10px 16px;border:0;border-radius:10px;background:#1e3c72;color:#fff;cursor:pointer">
     Открыть проверку обследования
   </button>
-  <iframe class="preop-frame" title="{AUDIT_IFRAME_TITLE}" src="{base_url}"
+  <iframe class="preop-frame" title="{AUDIT_IFRAME_TITLE}" src="{safe_url}"
     style="display:none;width:100%;height:900px;border:1px solid #cbd5e1;border-radius:12px;margin-top:12px"></iframe>
 </div>
 <script>

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Idempotent production deployment for the PreOpCheck app on the Reg.ru VPS.
+# Runs on the VPS as root; invoked by .github/workflows/deploy.yml.
+set -euo pipefail
+
+APP_DIR="${PREOP_APP_DIR:-/opt/preop-check}"
+DOMAIN="${PREOP_DOMAIN:-89-108-113-189.sslip.io}"
+APP_USER="preop"
+APP_GROUP="preop"
+DATA_DIR="/var/lib/preop-check"
+SERVICE="preop-check"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "deploy.sh must be run as root" >&2
+  exit 1
+fi
+if [[ ! -d "$APP_DIR/.git" ]]; then
+  echo "Repository not found in $APP_DIR" >&2
+  exit 1
+fi
+
+cd "$APP_DIR"
+
+for cmd in python3 tesseract curl systemctl; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Required command is missing: $cmd" >&2
+    exit 1
+  fi
+done
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+  useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+fi
+
+if [[ ! -x .venv/bin/python ]]; then
+  python3 -m venv .venv
+fi
+.venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.txt
+
+install -d -m 0755 -o root -g root "$DATA_DIR"
+install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage"
+install -m 0644 -o root -g root deploy/preop-check.service "/etc/systemd/system/$SERVICE.service"
+
+# Once a certificate exists, install the HTTPS reverse proxy configuration.
+# Initial issuance is done separately (see DEPLOYMENT.md).
+if command -v nginx >/dev/null 2>&1 && [[ -s "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]]; then
+  install -d /var/www/html
+  sed "s|__DOMAIN__|$DOMAIN|g" deploy/nginx-preop.conf > /etc/nginx/sites-available/preop-check
+  ln -sfn /etc/nginx/sites-available/preop-check /etc/nginx/sites-enabled/preop-check
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t
+fi
+
+systemctl daemon-reload
+systemctl enable "$SERVICE" >/dev/null
+systemctl restart "$SERVICE"
+
+health_file="$(mktemp)"
+trap 'rm -f "$health_file"' EXIT
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 20 http://127.0.0.1:8080/api/health -o "$health_file" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if [[ ! -s "$health_file" ]]; then
+  echo "Application health endpoint is unavailable" >&2
+  systemctl status "$SERVICE" --no-pager >&2 || true
+  journalctl -u "$SERVICE" -n 50 --no-pager >&2 || true
+  exit 1
+fi
+
+.venv/bin/python - "$health_file" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+print("health:", {k: data.get(k) for k in (
+    "success", "service", "version", "tesseract_available", "hint", "install_check"
+)})
+if not data.get("success"):
+    raise SystemExit("health: success is not true")
+if not data.get("install_check", {}).get("ok"):
+    raise SystemExit("install_check failed: %r" % data.get("install_check"))
+if not data.get("tesseract_available"):
+    raise SystemExit("OCR self-test failed: %r" % data.get("hint"))
+PY
+
+if systemctl is-active --quiet nginx; then
+  nginx -t
+  systemctl reload nginx
+fi
+echo "Deployment completed successfully."
