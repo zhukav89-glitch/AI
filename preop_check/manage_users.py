@@ -75,6 +75,7 @@ def cmd_set_password(args: argparse.Namespace) -> None:
     })
     entry.setdefault("created_at", utc_now_iso())
     entry.setdefault("role", "user")
+    entry["password_changed_at"] = utc_now_iso()
     users[username] = entry
     save_users(users, path)
     print("Пароль установлен для пользователя {} ({}).".format(username, display_name))

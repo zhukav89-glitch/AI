@@ -77,6 +77,24 @@ class AuthTests(unittest.TestCase):
         with mock.patch("auth.time.time", return_value=time.time() + 3700):
             self.assertIsNone(auth.verify_session(token, self.users_path))
 
+    def test_password_change_invalidates_old_sessions(self):
+        old_token = auth.create_session("admin", self.users_path)
+        new_password = "Completely-New-Password-2026!"
+        with self.assertRaises(auth.InvalidPassword):
+            auth.change_password("admin", "wrong-current-password", new_password, self.users_path)
+        self.assertIsNotNone(auth.verify_session(old_token, self.users_path))
+        with self.assertRaises(ValueError):
+            auth.change_password("admin", self.password, "short", self.users_path)
+        with self.assertRaises(ValueError):
+            auth.change_password("admin", self.password, self.password, self.users_path)
+        auth.change_password("admin", self.password, new_password, self.users_path)
+        self.assertIsNone(auth.verify_session(old_token, self.users_path))
+        self.assertIsNone(auth.authenticate("admin", self.password, self.users_path))
+        self.assertIsNotNone(auth.authenticate("admin", new_password, self.users_path))
+        new_token = auth.create_session("admin", self.users_path)
+        self.assertEqual(auth.verify_session(new_token, self.users_path), "admin")
+        self.assertTrue(auth.get_user("admin", self.users_path).get("password_changed_at"))
+
     def test_session_cookie_flags(self):
         cookie = auth.session_cookie("token-value")
         self.assertIn("preop_session=token-value", cookie)

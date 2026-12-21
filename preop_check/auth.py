@@ -31,6 +31,10 @@ class UsernameTaken(ValueError):
     """Логин уже занят другим пользователем."""
 
 
+class InvalidPassword(ValueError):
+    """Неверный текущий пароль."""
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -216,6 +220,29 @@ def create_user(username: str, password: str, display_name: Optional[str] = None
         save_users(users, path)
     return {"username": normalized, "display_name": name,
             "created_at": created_at, "role": "user"}
+
+
+def change_password(username: str, current_password: str, new_password: str,
+                    path: Optional[Path] = None) -> None:
+    """Меняет пароль после проверки текущего. Старые сессии становятся недействительны."""
+    normalized = normalize_username(username)
+    if not normalized or not isinstance(current_password, str) or not current_password:
+        raise InvalidPassword("Введите текущий пароль")
+    with _USERS_LOCK:
+        users = load_users(path)
+        entry = users.get(normalized)
+        if not isinstance(entry, dict) or not entry.get("password_hash"):
+            raise InvalidPassword("Неверный текущий пароль")
+        if not verify_password(current_password, entry["password_hash"]):
+            raise InvalidPassword("Неверный текущий пароль")
+        validate_password(new_password, normalized)
+        if current_password == new_password:
+            raise ValueError("Новый пароль должен отличаться от текущего")
+        updated = dict(entry)
+        updated["password_hash"] = hash_password(new_password)
+        updated["password_changed_at"] = utc_now_iso()
+        users[normalized] = updated
+        save_users(users, path)
 
 
 def _secret() -> bytes:
