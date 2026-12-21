@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Ежедневное удаление загруженных исходных файлов PreOpControl.
+
+Удаляет только каталоги загрузок с именем YYYYMMDD_HHMMSS внутри storage.
+Отчёты и история в /var/lib/preop-check/history не затрагиваются.
+"""
+import argparse
+import os
+import re
+import shutil
+import sys
+from datetime import datetime
+
+try:
+    import fcntl
+except ImportError:  # Windows: блокировка недоступна, на VPS Linux она обязательна
+    fcntl = None
+
+DEFAULT_STORAGE = "/var/lib/preop-check/storage"
+LOCK_NAME = ".preop-storage.lock"
+UPLOAD_DIR_RX = re.compile(r"^\d{8}_\d{6}$")
+
+
+def directory_stats(path):
+    files = 0
+    size = 0
+    for root, dirs, names in os.walk(path, followlinks=False):
+        for name in names:
+            try:
+                st = os.lstat(os.path.join(root, name))
+                files += 1
+                size += st.st_size
+            except OSError:
+                pass
+    return files, size
+
+
+def prune(storage, dry_run=False):
+    storage = os.path.abspath(storage)
+    if storage == os.path.abspath(os.sep):
+        raise SystemExit("refusing to clean filesystem root")
+    if not os.path.isdir(storage):
+        print("storage directory not found: %s" % storage)
+        return 0
+    lock_path = os.path.join(storage, LOCK_NAME)
+    removed_dirs = removed_files = removed_bytes = failed = 0
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(lock_fd, "r+b") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            names = sorted(os.listdir(storage))
+            for name in names:
+                if not UPLOAD_DIR_RX.fullmatch(name):
+                    continue
+                path = os.path.join(storage, name)
+                if os.path.islink(path) or not os.path.isdir(path):
+                    continue
+                files, size = directory_stats(path)
+                if dry_run:
+                    print("would remove %s (%d files, %d bytes)" % (path, files, size))
+                    removed_dirs += 1
+                    removed_files += files
+                    removed_bytes += size
+                    continue
+                try:
+                    shutil.rmtree(path)
+                    removed_dirs += 1
+                    removed_files += files
+                    removed_bytes += size
+                    print("removed %s (%d files, %d bytes)" % (path, files, size))
+                except OSError as exc:
+                    failed += 1
+                    print("ERROR removing %s: %s" % (path, exc), file=sys.stderr)
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    print("[%s] preop-prune-uploads: storage=%s %s removed_dirs=%d files=%d bytes=%d failed=%d" % (
+        stamp, storage, "dry-run" if dry_run else "done",
+        removed_dirs, removed_files, removed_bytes, failed))
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Delete PreOpControl uploaded source files")
+    parser.add_argument("--storage", default=os.getenv("PREOP_STORAGE_DIR", DEFAULT_STORAGE))
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    return prune(args.storage, args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

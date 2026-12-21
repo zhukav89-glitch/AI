@@ -10,6 +10,7 @@ APP_GROUP="preop"
 DATA_DIR="/var/lib/preop-check"
 AUTH_DIR="/etc/preop-check"
 SERVICE="preop-check"
+PRUNE_TIMER="preop-prune-uploads.timer"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "deploy.sh must be run as root" >&2
@@ -53,6 +54,10 @@ chmod 0750 "$AUTH_DIR"
 chown root:root "$AUTH_DIR/auth.env"
 chmod 0600 "$AUTH_DIR/auth.env"
 install -m 0644 -o root -g root deploy/preop-check.service "/etc/systemd/system/$SERVICE.service"
+install -d -m 0755 -o root -g root /usr/local/libexec
+install -m 0755 -o root -g root deploy/preop-prune-uploads /usr/local/libexec/preop-prune-uploads
+install -m 0644 -o root -g root deploy/preop-prune-uploads.service "/etc/systemd/system/preop-prune-uploads.service"
+install -m 0644 -o root -g root deploy/preop-prune-uploads.timer "/etc/systemd/system/$PRUNE_TIMER"
 
 # RapidOCR установлен отдельно от приложения (собственный venv на VPS).
 # При его наличии обновляем обёртку с ограничением размера изображения для 1 ГБ RAM.
@@ -73,6 +78,8 @@ fi
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
+systemctl enable "$PRUNE_TIMER" >/dev/null
+systemctl restart "$PRUNE_TIMER"
 systemctl restart "$SERVICE"
 
 health_file="$(mktemp)"

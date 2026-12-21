@@ -278,6 +278,43 @@ XDG_CACHE направлены туда же. Весь OCR локальный, �
 `deploy/deploy.sh` при наличии `/opt/rapidocr-venv/bin/python` сам обновляет
 исполняемую обёртку и symlink `/usr/local/bin/rapidocr-ru`.
 
+### Ежедневное удаление загруженных исходных файлов
+
+Время на VPS — UTC, поэтому в systemd-таймере явно указана зона:
+
+```ini
+OnCalendar=*-*-* 23:00:00 Europe/Moscow
+```
+
+`deploy/deploy.sh` устанавливает и включает:
+
+- `/usr/local/libexec/preop-prune-uploads` — скрипт очистки (запуск от `preop`);
+- `preop-prune-uploads.service` — oneshot-задание с `ProtectSystem=strict`,
+  `ReadWritePaths=/var/lib/preop-check/storage`;
+- `preop-prune-uploads.timer` — ежедневный запуск в **23:00 МСК**.
+
+Удаляются **только** каталоги загрузок с именем `YYYYMMDD_HHMMSS` внутри
+`/var/lib/preop-check/storage` (включая все вложенные исходники). История,
+отчёты, пользователи и `/var/lib/preop-check/auth` не затрагиваются.
+`Persistent` намеренно не включён: если VPS был выключен в 23:00, очистка
+выполнится в следующее 23:00, а не при запуске.
+
+`orchestrator._save_files` и скрипт используют общий `flock` на файле
+`.preop-storage.lock`: очистка не может удалить каталог в момент записи
+новой загрузки. Уже идущий OCR использует данные в памяти, поэтому удаление
+оригиналов в 23:00 не прерывает текущий анализ.
+
+Проверка без удаления:
+
+```bash
+sudo -u preop /usr/local/libexec/preop-prune-uploads --dry-run
+systemctl list-timers preop-prune-uploads.timer --no-pager
+journalctl -u preop-prune-uploads.service -n 20 --no-pager
+```
+
+Отключить расписание: `systemctl disable --now preop-prune-uploads.timer`.
+Загрузки, сделанные после 23:00, остаются до следующего 23:00.
+
 На VPS один vCPU. Страница сканированного PDF обрабатывается локально
 Tesseract в несколько проходов; по замеру на реальном скане это занимает
 около 1,5–2 минут на страницу. Поэтому PDF на 10 сканов может обрабатываться

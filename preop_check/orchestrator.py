@@ -16,6 +16,10 @@ import logging
 import os
 from datetime import date, datetime
 from typing import Dict, List, Optional
+try:
+    import fcntl
+except ImportError:  # Windows — блокировка каталога нужна только на Linux/VPS
+    fcntl = None
 
 from analyzer import analyze_case
 from deid import Deidentifier
@@ -187,21 +191,32 @@ class Orchestrator:
         import base64
         out = []
         os.makedirs(self.settings.storage_dir, exist_ok=True)
-        case_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
-        for f in files:
-            name = os.path.basename(f.get("name") or "file")
-            raw = f.get("content") or ""
-            if isinstance(raw, str):
-                raw = base64.b64decode(raw)
-            digest = hashlib.sha256(raw).hexdigest()[:16]
-            path = os.path.join(self.settings.storage_dir, case_dir,
-                                f"{digest}_{name}")
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as fh:
-                fh.write(raw)
-            out.append({"name": name, "data": raw, "size": len(raw),
-                        "sha256": digest, "path": path})
-        return out
+        # Тот же flock использует ежедневный очиститель исходников, чтобы
+        # не удалить каталог в момент записи только что начатой загрузки.
+        lock_file = open(os.path.join(self.settings.storage_dir,
+                                     ".preop-storage.lock"), "a+b")
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            case_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
+            for f in files:
+                name = os.path.basename(f.get("name") or "file")
+                raw = f.get("content") or ""
+                if isinstance(raw, str):
+                    raw = base64.b64decode(raw)
+                digest = hashlib.sha256(raw).hexdigest()[:16]
+                path = os.path.join(self.settings.storage_dir, case_dir,
+                                    f"{digest}_{name}")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(raw)
+                out.append({"name": name, "data": raw, "size": len(raw),
+                            "sha256": digest, "path": path})
+            return out
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
 
     @staticmethod
     def _parse_user_date(s: str) -> Optional[date]:

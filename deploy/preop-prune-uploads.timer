@@ -1,0 +1,10 @@
+[Unit]
+Description=Run PreOpControl source-file cleanup daily at 23:00 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 23:00:00 Europe/Moscow
+AccuracySec=1s
+Unit=preop-prune-uploads.service
+
+[Install]
+WantedBy=timers.target

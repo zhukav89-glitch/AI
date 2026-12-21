@@ -1,0 +1,21 @@
+[Unit]
+Description=PreOpControl daily cleanup of uploaded source files
+After=local-fs.target
+ConditionPathExists=/var/lib/preop-check/storage
+
+[Service]
+Type=oneshot
+User=preop
+Group=preop
+ExecStart=/usr/local/libexec/preop-prune-uploads
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/preop-check/storage
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
