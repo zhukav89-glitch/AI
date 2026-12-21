@@ -1,0 +1,319 @@
+# -*- coding: utf-8 -*-
+"""Краткие клинические данные из документов без лабораторных показателей.
+
+Нужны для столбца «Результат»: группа крови, инфекционные маркеры, заключения
+ЭКГ, терапевта и анестезиолога должны быть видны и у просроченных, и у
+нерегламентированных обследований.
+"""
+import re
+from typing import Iterable, List, Optional
+
+
+def _clean(value) -> str:
+    text = str(value or "").replace("\xa0", " ")
+    text = re.sub(r"\s+", " ", text).strip(" ;:-,.\t")
+    return text.replace("|", "/")
+
+
+def _lines(text: str) -> List[str]:
+    result = []
+    for raw in (text or "").splitlines():
+        line = re.sub(r"\s+", " ", raw).strip()
+        if line:
+            result.append(line)
+    return result
+
+
+def _shorten(text: str, limit: int = 700) -> str:
+    text = _clean(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut + "…"
+
+
+def _status_value(raw: str) -> str:
+    low = raw.lower().replace("ё", "е")
+    if low.startswith("отриц") or "не обнаруж" in low:
+        return "отрицательно"
+    if low.startswith("полож"):
+        return "положительно"
+    if low.startswith("не реактив") or low.startswith("нереактив"):
+        return "не реактивно"
+    if "реактив" in low:
+        return "реактивно"
+    if "обнаруж" in low:
+        return "обнаружено"
+    return _clean(raw)
+
+
+STATUS_RX = re.compile(
+    r"(отриц\w*|положит\w*|не\s+обнаруж\w*|обнаруж\w*|не\s*реактив\w*|реактивн?\w*)",
+    re.I,
+)
+
+
+def _marker_status(lines: List[str], marker_rx: str) -> Optional[str]:
+    """Ищет значение качественного теста в строке с маркером или 1–2 строках ниже."""
+    rx = re.compile(marker_rx, re.I)
+    for index, line in enumerate(lines):
+        if not rx.search(line):
+            continue
+        for candidate in [line] + lines[index + 1:index + 3]:
+            match = STATUS_RX.search(candidate)
+            if match:
+                return _status_value(match.group(1))
+    return None
+
+
+def group_summary(text: str) -> str:
+    """Группа крови, Rh, фенотип/Kell и аллоиммунные антитела."""
+    parts: List[str] = []
+    group = re.search(
+        r"Группа\s+крови\s*(?:[:\-–—]\s*|\s+)"
+        r"([ABАВ0ОO]{1,3}\s*\(\s*[0IVXА-ЯA-Za-zivx]{1,5}\s*\))",
+        text, re.I,
+    )
+    if group:
+        parts.append("Группа крови: " + _clean(group.group(1)))
+    rh = re.search(
+        r"Резус(?:\s*[- ]?\s*фактор|\s+принадлежность)?\s*[:\-–—]?\s*"
+        r"([^\n]{1,70})",
+        text, re.I,
+    )
+    if rh:
+        value = _clean(rh.group(1))
+        if value and not re.match(r"^(?:фактор|принадлежность)$", value, re.I):
+            parts.append("Резус-фактор: " + value)
+    phenotype = re.search(
+        r"(?:Фенотип\w*\s+эритроцитов|Фенотип\w*)\s*[:\-–—]?\s*"
+        r"([^\n]+(?:\n\s*\([^\n]+\))?)",
+        text, re.I,
+    )
+    if phenotype:
+        parts.append("Фенотип: " + _clean(phenotype.group(1)))
+    antibodies = re.search(
+        r"Аллоиммунн\w*\s+(?:антиэритроцитарн\w*\s+)?антител\w*\s*[:\-–—]?\s*"
+        r"([^\n]{1,70})",
+        text, re.I,
+    )
+    if not antibodies:
+        antibodies = re.search(
+            r"Антиэритроцитарн\w*\s+антител\w*\s*[:\-–—]?\s*([^\n]{1,70})",
+            text, re.I,
+        )
+    if antibodies:
+        parts.append("Аллоиммунные антитела: " + _clean(antibodies.group(1)))
+    return "; ".join(parts)
+
+
+def infection_summary(text: str) -> str:
+    """Качественные результаты ВИЧ, HBsAg и anti-HCV (в т.ч. из OCR-строк)."""
+    lines = _lines(text)
+    parts: List[str] = []
+    hiv = _marker_status(lines, r"(?:\bВИЧ\b|HIV)")
+    if hiv:
+        parts.append("ВИЧ: " + hiv)
+    hbsag = _marker_status(
+        lines,
+        r"(?:HBsAg|HBs\s*Ag|HBs-?антиген|Гепатит\s*[ВB]\b|антиген\w*\s+гепатита\s*[ВB])",
+    )
+    if hbsag:
+        parts.append("HBsAg: " + hbsag)
+    hbcore = _marker_status(
+        lines,
+        r"(?:Anti-?HBcor|Anti-?HBc|HBcore|HBcAg|Анти-?\s*[НH][®ВB]?[сc][оo][гg][еe])",
+    )
+    if hbcore:
+        parts.append("Anti-HBcore IgG: " + hbcore)
+    hcv = _marker_status(lines, r"(?:Anti-?HCV|Анти-?HCV|Гепатит\s*[СC]\b|антител\w*[^\n]{0,35}гепатита\s*[СC]|HCV)")
+    if hcv:
+        parts.append("Anti-HCV: " + hcv)
+    return "; ".join(parts)
+
+
+def syphilis_summary(text: str) -> str:
+    lines = _lines(text)
+    parts: List[str] = []
+    trep = _marker_status(
+        lines,
+        r"(?:Treponema|бледной\s+трепонем|трепонем\w*\s+pallidum|Антитела\s+к\s+Treponema)",
+    )
+    if trep:
+        parts.append("Treponema pallidum: " + trep)
+    rpr = _marker_status(
+        lines,
+        r"(?:RPR|РМП|РПР|реакц\w*\s+микропреципитац\w*|реакц\w*\s+на\s+сифилис)",
+    )
+    if rpr:
+        parts.append("RPR/РМП: " + rpr)
+    return "; ".join(parts)
+
+
+_SECTION_STOP = re.compile(
+    r"^(?:Врач(?=\s*[:.]|\s|$)|Подпис|ДОКУМЕНТ|Данное\s+заключение|Рекомендаци|"
+    r"Уважаемые|Узнавайте|Наведите|С\s+диагнозом|Исследование\s+(?:проводил|выполнил)|"
+    r"Ответственный|Заведующий|Дата\s+выдачи|\[стр\.|\(подпись|"
+    r"Примечание|Заключение\s+не\s+является|"
+    r"Эластичное|Противопоказания\s+для|Степень\s+операционно|Планируется|"
+    r"Группа\s+информирован|Группа\s+информированное)",
+    re.I,
+)
+
+
+def _conclusion_lines(lines: List[str]) -> str:
+    head = re.compile(
+        r"^(?:(?:Инструментальное|Клиническое|Предварительное|Окончательное)\s+)?"
+        r"Заключ[её]ние\s*(?:[:\-–—;]\s*)?(.*)$",
+        re.I,
+    )
+    for index, line in enumerate(lines):
+        match = head.match(line)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if rest.lower().startswith("не является"):
+            continue
+        block = [rest] if rest else []
+        for following in lines[index + 1:index + 12]:
+            if _SECTION_STOP.match(following) or head.match(following):
+                break
+            block.append(following)
+            if sum(len(part) for part in block) > 900:
+                break
+        result = _clean(" ".join(block))
+        if result:
+            return result
+    return ""
+
+
+def ecg_summary(text: str) -> str:
+    lines = _lines(text)
+    conclusion = _conclusion_lines(lines)
+    if conclusion:
+        return "Заключение: " + _shorten(conclusion, 600)
+    parts = []
+    rhythm = re.search(r"\bРитм\s*[:\-–—]?\s*([^\n.;]+)", text, re.I)
+    if rhythm:
+        parts.append("Ритм: " + _clean(rhythm.group(1)))
+    hr = re.search(r"(?:ЧСС|Частота\s+сокращений)\s*[:\-–—]?\s*(\d{2,3}\s*(?:уд[^\n.;]*)?)", text, re.I)
+    if hr:
+        parts.append("ЧСС: " + _clean(hr.group(1)))
+    eos = re.search(r"(?:ЭОС|[ЭE]лектрическая\s+ось)\s*[:\-–—]?\s*([^\n.;]+)", text, re.I)
+    if eos:
+        parts.append("ЭОС: " + _clean(eos.group(1)))
+    return "; ".join(parts)
+
+
+def therapist_summary(text: str) -> str:
+    lines = _lines(text)
+    label = re.compile(r"Толерантность\s+к\s+оперативному\s+лечению\s*[:\-–—]?\s*(.*)$", re.I)
+    for index, line in enumerate(lines):
+        match = label.search(line)
+        if not match:
+            continue
+        block = [match.group(1)] if match.group(1).strip() else []
+        for following in lines[index + 1:index + 8]:
+            if _SECTION_STOP.match(following):
+                break
+            block.append(following)
+        value = _clean(" ".join(block))
+        if value:
+            return "Толерантность к оперативному лечению: " + _shorten(value, 600)
+    return ""
+
+
+def anesthesia_summary(text: str) -> str:
+    lines = _lines(text)
+    parts: List[str] = []
+    conclusion = _conclusion_lines(lines)
+    if conclusion:
+        parts.append("Заключение: " + _clean(conclusion))
+
+    for label, title in (
+        (r"Противопоказания\s+для\s+анестезии", "Противопоказания для анестезии"),
+        (r"Планируется", "Планируется"),
+    ):
+        rx = re.compile(label, re.I)
+        for index, line in enumerate(lines):
+            match = rx.search(line)
+            if not match:
+                continue
+            value = _clean(line[match.end():]).lstrip(" :-–—")
+            if not value and index + 1 < len(lines):
+                value = _clean(lines[index + 1])
+            if value and len(value) <= 100:
+                parts.append(title + ": " + value)
+            break
+    asa = re.search(r"(?:по\s+)?ASA\s*[:\-–—]?\s*([IVX]{1,4}|\d)\b", text, re.I)
+    if asa:
+        parts.append("ASA: " + _clean(asa.group(1)).upper())
+    result = "; ".join(dict.fromkeys(part for part in parts if part))
+    return _shorten(result, 800)
+
+
+def generic_summary(text: str) -> str:
+    lines = _lines(text)
+    conclusion = _conclusion_lines(lines)
+    if conclusion:
+        return "Заключение: " + _shorten(conclusion, 650)
+    for index, line in enumerate(lines):
+        match = re.match(
+            r"^(?:Результат\s+(?:цитологического\s+)?исследования|Цитограмма)\s*[:\-–—]?\s*(.*)$",
+            line, re.I,
+        )
+        if match:
+            block = ([match.group(1)] if match.group(1).strip() else [])
+            for following in lines[index + 1:index + 5]:
+                if _SECTION_STOP.match(following):
+                    break
+                block.append(following)
+            value = _clean(" ".join(block))
+            if value:
+                return _shorten(value, 650)
+    return ""
+
+
+SUMMARY_BY_TYPE = {
+    "grp": group_summary,
+    "inf": infection_summary,
+    "sif": syphilis_summary,
+    "ekg": ecg_summary,
+    "ter": therapist_summary,
+    "anes": anesthesia_summary,
+}
+
+
+def summarize_document(doc_type: str, text: str) -> str:
+    fn = SUMMARY_BY_TYPE.get(doc_type)
+    if fn is not None:
+        value = fn(text or "")
+        if value:
+            return value
+    return generic_summary(text or "")
+
+
+def summarize_documents(docs: Iterable, doc_types: Iterable[str]) -> str:
+    """Собирает краткие данные из подходящих документов без дублей."""
+    types = list(doc_types or [])
+    parts: List[str] = []
+    seen_text = set()
+    for doc in docs:
+        if not (set(doc.all_types) & set(types)):
+            continue
+        text = doc.text or ""
+        if text in seen_text:
+            continue
+        seen_text.add(text)
+        before = len(parts)
+        for doc_type in types:
+            if doc_type not in doc.all_types:
+                continue
+            value = summarize_document(doc_type, text)
+            if value and value not in parts:
+                parts.append(value)
+        if len(parts) == before:
+            value = generic_summary(text)
+            if value and value not in parts:
+                parts.append(value)
+    return "; ".join(parts)

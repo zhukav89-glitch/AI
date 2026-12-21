@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 
 from parser import Document, Finding, _is_negative, LAB_TYPES
 from rules import Rule, FALLBACK_REFS
+from doc_summary import summarize_documents
 
 
 @dataclass
@@ -28,6 +29,8 @@ class RuleResult:
     deviations: List[str] = field(default_factory=list)
     no_reference: List[str] = field(default_factory=list)
     matched_docs: List[str] = field(default_factory=list)
+    summary: str = ""                     # краткие данные документа без lab-показателей
+    summary_source: str = ""              # text_layer | ocr
 
 
 @dataclass
@@ -109,6 +112,15 @@ def analyze_case(docs: List[Document], rules: List[Rule],
                 rr.values = list(d.findings)
             for f in rr.values:
                 _check_deviation(f, rr, FALLBACK_REFS)
+            if not rr.values:
+                # Нелабораторные документы (группа крови, инфекции, ЭКГ,
+                # осмотры) не имеют объекта Finding, но их данные должны
+                # выводиться в таблице независимо от срока/регламентации.
+                rr.summary = summarize_documents(group, rule.doc_types)
+                if rr.summary:
+                    sources = {c.source for c in group
+                               if set(c.all_types) & set(rule.doc_types)}
+                    rr.summary_source = "text_layer" if sources == {"text_layer"} else "ocr"
 
             # --- срок годности ---
             rr.date_status = _date_status(d.exam_date, surgery_date,

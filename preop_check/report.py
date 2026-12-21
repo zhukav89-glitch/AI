@@ -85,8 +85,16 @@ class ReportBuilder:
             if rr.found == "Не найдено":
                 row_vals, row_refs, row_eval, row_rec = "—", "—", "—", "—"
             else:
-                vals = [_show(f) for f in rr.values] or ["—"]
-                row_vals = "; ".join(vals)
+                vals = [_show(f) for f in rr.values]
+                if vals:
+                    row_vals = "; ".join(vals)
+                elif rr.summary:
+                    # Данные документа (группа крови, инфекции, ЭКГ, осмотры)
+                    # показываем и для просроченных, и для нерегламентированных
+                    # обследований.
+                    row_vals = rr.summary
+                else:
+                    row_vals = "—"
                 refs = []
                 for f in rr.values:
                     if f.ref_low is not None or f.ref_high is not None:
@@ -115,7 +123,14 @@ class ReportBuilder:
                     if key.startswith("Подтверждено") and "чтениями OCR" in key:
                         key = "Подтверждено 2–3 чтениями OCR"
                     recs[key] = recs.get(key, 0) + 1
-                row_rec = "; ".join(f"{k}: {v}" for k, v in sorted(recs.items())) if recs else "—"
+                if recs:
+                    row_rec = "; ".join(f"{k}: {v}" for k, v in sorted(recs.items()))
+                elif rr.summary:
+                    row_rec = ("Текстовый слой: не гарантия точности"
+                               if rr.summary_source == "text_layer"
+                               else "OCR: проверить по оригиналу")
+                else:
+                    row_rec = "—"
                 if len(rr.matched_docs) > 1:
                     row_rec += f" (бланков: {len(rr.matched_docs)})"
 

@@ -1,0 +1,171 @@
+import pathlib
+import sys
+import unittest
+from datetime import date
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "preop_check"))
+
+from analyzer import analyze_case  # noqa: E402
+from doc_summary import (  # noqa: E402
+    anesthesia_summary, ecg_summary, group_summary, infection_summary,
+    summarize_document, syphilis_summary, therapist_summary,
+)
+from parser import Document, PatientCard  # noqa: E402
+from report import ReportBuilder  # noqa: E402
+from rules import BASE  # noqa: E402
+
+GRP = """Биохимические исследования
+Группа крови
+B(III)
+Резус фактор
+D- положительный
+Фенотипирование эритроцитов
+С;с;e;е; Kell: -
+(отрицательный)
+Аллоиммунные
+антиэритроцитарные антитела
+не обнаружены
+"""
+
+INF = """Анализ крови на сифилис
+Антитела к Treponema отрицательно =
+pallidum (суммарные.)
+Анализ крови на ВИЧ
+Антиген к ВИЧ (методом ИФА) |отрицательный ~ отрицательно
+Анализ крови на гепатиты
+Гепатит В (HBsAg) отрицательный. не обнаружен
+Анти-Н®соге IgG отрицательный не обнаружен
+(антитела класса G к ядерному антигену гепатита В)
+Гепатит С (anti-HCV) отрицательный не обнаружен
+"""
+
+ECG = """ЭКГ
+Ритм: синусовый.
+Частота сокращений: 84 уд./мин.
+ЭОС: отклонена влево.
+ЗАКЛЮЧЕНИЕ;
+Ритм синусовый, 84 уд/мин.
+Незначительные изменения миокарда.
+Врач ФД И.И.
+Уважаемые пациенты! Результаты исследования не являются диагнозом.
+"""
+
+THERAPIST = """Прием (осмотр, консультация) врача-терапевта первичный
+Дата осмотра:
+24.04.2026
+Толерантность к оперативному лечению: на момент осмотра противопоказаний к
+оперативному лечению не выявлено, предоставить результат мазка на флору лечащему
+врачу, забор от 24.04.26 - в работе
+Врач:
+Иванова И.И.
+"""
+
+ANES = """Первичный осмотр анестезиолога
+Заключение
+К проведению анестезиологического пособия противопоказаний нет . Риск развития
+ВТЭО 4 балла (отеки, возраст. ИМТ., объем оперативного вмешательства).
+Эластичное бинтование нижних конечностей: Да
+Противопоказания для анестезии: Нет
+Степень операционно-анестезиологического риска по ASA: II
+Планируется: ТВА.
+Врач
+анестезиолог:
+"""
+
+
+class DocSummaryTests(unittest.TestCase):
+    def test_group_blood(self):
+        value = group_summary(GRP)
+        self.assertIn("Группа крови: B(III)", value)
+        self.assertIn("Резус-фактор: D- положительный", value)
+        self.assertIn("Kell: -", value)
+        self.assertIn("(отрицательный)", value)
+        self.assertIn("Аллоиммунные антитела: не обнаружены", value)
+
+    def test_infections(self):
+        value = infection_summary(INF)
+        self.assertIn("ВИЧ: отрицательно", value)
+        self.assertIn("HBsAg: отрицательно", value)
+        self.assertIn("Anti-HBcore IgG: отрицательно", value)
+        self.assertIn("Anti-HCV: отрицательно", value)
+
+    def test_syphilis_split_ocr_line(self):
+        value = syphilis_summary(INF)
+        self.assertIn("Treponema pallidum: отрицательно", value)
+
+    def test_ecg_conclusion(self):
+        value = ecg_summary(ECG)
+        self.assertIn("Ритм синусовый, 84 уд/мин", value)
+        self.assertIn("Незначительные изменения миокарда", value)
+        self.assertNotIn("Уважаемые", value)
+
+    def test_therapist_conclusion_not_cut_at_lowercase_vrachu(self):
+        value = therapist_summary(THERAPIST)
+        self.assertIn("противопоказаний к оперативному лечению не выявлено", value)
+        self.assertIn("врачу, забор от 24.04.26 - в работе", value)
+        self.assertNotIn("Иванова", value)
+
+    def test_anesthesia_conclusion_and_fields(self):
+        value = anesthesia_summary(ANES)
+        self.assertIn("противопоказаний нет", value)
+        self.assertIn("Риск развития ВТЭО 4 балла", value)
+        self.assertIn("Противопоказания для анестезии: Нет", value)
+        self.assertIn("ASA: II", value)
+        self.assertIn("Планируется: ТВА", value)
+        self.assertNotIn("анестезиолог:", value)
+
+    def test_generic_document_summary(self):
+        text = "Ультразвуковое исследование\nИнструментальное заключение: Без патологии.\nРекомендации: наблюдение"
+        value = summarize_document("uzi", text)
+        self.assertIn("Без патологии", value)
+        self.assertNotIn("наблюдение", value)
+
+
+class TableShowsDocumentDataTests(unittest.TestCase):
+    def test_data_present_even_if_expired_or_not_regulated(self):
+        docs = [
+            Document("grp.pdf", doc_type="grp", text=GRP, source="text_layer",
+                     exam_date=date(2026, 4, 24)),
+            Document("inf.pdf", doc_type="inf", text=INF, source="ocr",
+                     exam_date=date(2026, 4, 10)),
+            Document("sif.pdf", doc_type="sif", text=INF, source="ocr",
+                     exam_date=date(2026, 4, 10)),
+            Document("ekg.pdf", doc_type="ekg", text=ECG, source="ocr",
+                     exam_date=date(2026, 4, 21)),
+            Document("ter.pdf", doc_type="ter", text=THERAPIST, source="text_layer",
+                     exam_date=date(2026, 4, 24)),
+            Document("anes.pdf", doc_type="anes", text=ANES, source="text_layer",
+                     exam_date=date(2026, 4, 24)),
+        ]
+        orders = {"1.6", "1.7", "1.8", "1.9", "1.10", "1.11"}
+        rules = [rule for rule in BASE if rule.order in orders]
+        analysis = analyze_case(docs, rules, date(2026, 12, 21))
+        by_order = {rr.rule.order: rr for rr in analysis.rule_results}
+        self.assertTrue(all(rr.summary for rr in analysis.rule_results))
+        self.assertEqual(by_order["1.6"].date_status, "Не регламентирован")
+        self.assertTrue(by_order["1.7"].date_status.startswith("Просрочено"))
+
+        md = ReportBuilder().build_markdown(
+            PatientCard(age=43, sex="Жен"), "", "", "", date(2026, 12, 21), [],
+            analysis, [], surgery_date_auto=False,
+        )
+        rows = {line.split("|")[1].strip(): line for line in md.splitlines()
+                if line.startswith("| ") and line.count("|") >= 11}
+        for order in sorted(orders):
+            self.assertIn(order, rows)
+        self.assertIn("Не регламентирован", rows["1.6"])
+        self.assertIn("Группа крови: B(III)", rows["1.6"])
+        self.assertIn("ВИЧ: отрицательно", rows["1.7"])
+        self.assertIn("Просрочено", rows["1.7"])
+        self.assertIn("Treponema pallidum: отрицательно", rows["1.8"])
+        self.assertIn("Ритм синусовый, 84 уд/мин", rows["1.9"])
+        self.assertIn("противопоказаний к оперативному лечению не выявлено", rows["1.10"])
+        self.assertIn("ASA: II", rows["1.11"])
+        # В столбце «Распознавание» теперь есть источник, а не просто «—».
+        self.assertIn("Текстовый слой: не гарантия точности", rows["1.10"])
+        self.assertIn("OCR: проверить по оригиналу", rows["1.9"])
+
+
+if __name__ == "__main__":
+    unittest.main()
