@@ -13,6 +13,7 @@ Environment=HOST=127.0.0.1
 Environment=PORT=8080
 Environment=STORAGE_DIR=/var/lib/preop-check/storage
 Environment=TESSERACT_CMD=/usr/bin/tesseract
+EnvironmentFile=/etc/preop-check/auth.env
 ExecStart=/opt/preop-check/.venv/bin/python /opt/preop-check/preop_check/server.py
 Restart=on-failure
 RestartSec=3
