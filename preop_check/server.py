@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Локальный веб-сервер «ПреОпКонтроль». Закрытый контур: без CDN и внешних скриптов."""
+import html as html_lib
 import json
 
 from version import VERSION, install_check
@@ -7,12 +8,17 @@ import logging
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import CookieError, SimpleCookie
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
 
+import auth as authlib                           # noqa: E402
 from orchestrator import Orchestrator            # noqa: E402
 from settings import Settings                    # noqa: E402
+
+MAX_ANALYZE_BODY_BYTES = 64 * 1024 * 1024
 
 settings = Settings.from_env()
 orchestrator = Orchestrator(settings)
@@ -57,7 +63,12 @@ pre{white-space:pre-wrap;font-family:inherit}
 .tab{padding:6px 14px;border:1px solid #cbd5e1;border-radius:999px;cursor:pointer;font-size:13px;background:#fff}
 .tab.on{background:#1e3c72;color:#fff;border-color:#1e3c72}
 .note{font-size:12px;color:#5a6e85;margin-top:10px}
+.userbar{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-bottom:10px;font-size:13px;color:#5a6e85}
+.userbar strong{color:#0b2b3d}
+#logout{padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
+#logout:hover{background:#f1f5f9}
 </style></head><body><div class="wrap">
+<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
 <div class="sub">Проверка предоперационного обследования по приказу №41-ОД. Внутренний контур, данные не покидают сервер. Итоговое заключение выносит врач.</div>
 
@@ -146,22 +157,142 @@ $('run').onclick=async()=>{
   }catch(e){$('status').textContent='Ошибка: '+e.message}
   $('run').disabled=false;
 };
+$('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST'}); } finally { window.location.reload(); } };
 </script></html>"""
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Вход — ПреОпКонтроль</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:radial-gradient(circle at top,#e8efff 0,#eef2f8 45%,#edf2f7 100%);color:#0b2b3d}
+.card{width:100%;max-width:440px;background:#fff;border-radius:20px;padding:32px;box-shadow:0 18px 50px rgba(15,23,42,.12)}
+.brand{font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#2a5298;margin-bottom:18px}
+h1{font-size:26px;line-height:1.2;margin:0 0 10px}
+.lead{font-size:14px;line-height:1.5;color:#5a6e85;margin:0 0 22px}
+label{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}
+input{width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;outline:none}
+input:focus{border-color:#2a5298;box-shadow:0 0 0 3px rgba(42,82,152,.15)}
+button{width:100%;margin-top:20px;padding:12px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#1e3c72,#2a5298);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}
+.msg{min-height:20px;margin-top:14px;color:#b42318;font-size:13px;line-height:1.4}
+.note{margin:20px 0 0;font-size:12px;line-height:1.5;color:#5a6e85}
+</style></head><body>
+<main class="card">
+  <div class="brand">ПреОпКонтроль</div>
+  <h1>Вход в систему</h1>
+  <p class="lead">Доступ к проверке предоперационного обследования открыт только авторизованным сотрудникам.</p>
+  <form id="loginForm" novalidate>
+    <label for="username">Логин</label>
+    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+    <label for="password">Пароль</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit" id="loginBtn">Войти</button>
+    <div id="loginMsg" class="msg" role="alert"></div>
+  </form>
+  <p class="note">MVP. Сервис не заменяет консультацию врача. Не используйте общий пароль для нескольких сотрудников.</p>
+</main>
+<script>
+(() => {
+  const form = document.getElementById('loginForm');
+  const user = document.getElementById('username');
+  const pass = document.getElementById('password');
+  const btn = document.getElementById('loginBtn');
+  const msg = document.getElementById('loginMsg');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    msg.textContent = '';
+    if (!user.value.trim() || !pass.value) {
+      msg.textContent = 'Введите логин и пароль';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username: user.value, password: pass.value})
+      });
+      let data = {};
+      try { data = await response.json(); } catch (ignored) {}
+      if (!response.ok || !data.success) {
+        if (response.status === 429) throw new Error('Слишком много попыток входа. Повторите через минуту.');
+        throw new Error(data.error || 'Не удалось выполнить вход');
+      }
+      window.location.reload();
+    } catch (error) {
+      msg.textContent = error.message || 'Не удалось выполнить вход';
+      pass.value = '';
+      pass.focus();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+})();
+</script>
+</body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, body: bytes, ctype: str):
+    def _send(self, code: int, body: bytes, ctype: str, extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "null")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra_headers or []):
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
+    def _json(self, code: int, payload: dict, extra_headers=None):
+        self._send(code, json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
+                   "application/json; charset=utf-8", extra_headers)
+
+    def _current_user(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        morsel = cookie.get(authlib.COOKIE_NAME)
+        if not morsel:
+            return None
+        try:
+            return authlib.verify_session(morsel.value)
+        except Exception:
+            logging.exception("session verification error")
+            return None
+
+    def _read_json(self, limit: int):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            self._json(400, {"success": False, "error": "Некорректный Content-Length"})
+            return None
+        if length <= 0:
+            self._json(400, {"success": False, "error": "Пустой запрос"})
+            return None
+        if length > limit:
+            self._json(413, {"success": False, "error": "Слишком большой запрос"})
+            return None
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json(400, {"success": False, "error": "Некорректный JSON"})
+            return None
+
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
-        elif self.path == "/api/health":
+        path = urlsplit(self.path).path
+        if path in ("/", "/index.html"):
+            username = self._current_user()
+            if username:
+                page = HTML.replace("__PREOP_USER__", html_lib.escape(username))
+            else:
+                page = LOGIN_HTML
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/health":
             import shutil
             tcmd = settings.tesseract_cmd or shutil.which("tesseract")
             # реальный самотест: распознаем тестовую картинку через tesseract
@@ -202,15 +333,29 @@ class Handler(BaseHTTPRequestHandler):
                           else f"OCR НЕ РАБОТАЕТ: {ocr_test['error']}")),
             }, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         else:
-            self._send(404, b'{"error":"not found"}', "application/json")
+            self._json(404, {"success": False, "error": "not found"})
 
     def do_POST(self):
-        if self.path != "/api/analyze":
-            self._send(404, b'{"error":"not found"}', "application/json")
+        path = urlsplit(self.path).path
+        if path == "/api/login":
+            self._handle_login()
+            return
+        if path == "/api/logout":
+            self._json(200, {"success": True},
+                       [("Set-Cookie", authlib.session_cookie("", max_age=0))])
+            return
+        if path != "/api/analyze":
+            self._json(404, {"success": False, "error": "not found"})
+            return
+        if not self._current_user():
+            self._json(401, {"success": False, "error": "Требуется авторизация"})
             return
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = self._read_json(MAX_ANALYZE_BODY_BYTES)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                raise ValueError("Ожидается JSON-объект")
             result = orchestrator.process(
                 files=payload.get("files") or [],
                 direction=payload.get("direction") or "",
@@ -219,13 +364,50 @@ class Handler(BaseHTTPRequestHandler):
                 surgery_date_str=payload.get("surgery_date") or "",
                 comorbidity_keys=payload.get("comorbidities") or [],
             )
-            self._send(200, json.dumps(result, ensure_ascii=False, default=str).encode(),
-                       "application/json; charset=utf-8")
+            self._json(200, result)
         except Exception as e:
             logging.exception("analyze error")
-            self._send(500, json.dumps({"success": False, "error": str(e)},
-                                       ensure_ascii=False).encode(),
-                       "application/json; charset=utf-8")
+            self._json(500, {"success": False, "error": "Ошибка обработки документа"})
+
+    def _handle_login(self):
+        payload = self._read_json(8192)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"success": False, "error": "Некорректный запрос"})
+            return
+        username = payload.get("username")
+        password = payload.get("password")
+        if (not isinstance(username, str) or not isinstance(password, str)
+                or not username.strip() or not password
+                or len(username) > 128 or len(password) > 1024):
+            self._json(400, {"success": False, "error": "Введите логин и пароль"})
+            return
+        try:
+            user = authlib.authenticate(username, password)
+        except Exception:
+            logging.exception("authentication backend error")
+            self._json(503, {"success": False,
+                             "error": "Авторизация временно недоступна"})
+            return
+        if not user:
+            logging.warning("failed login attempt for %r", username.strip().lower()[:64])
+            self._json(401, {"success": False, "error": "Неверный логин или пароль"})
+            return
+        try:
+            token = authlib.create_session(user["username"])
+        except Exception:
+            logging.exception("session creation error")
+            self._json(503, {"success": False,
+                             "error": "Авторизация временно недоступна"})
+            return
+        logging.info("login succeeded for %r", user["username"])
+        self._json(
+            200,
+            {"success": True, "username": user["username"],
+             "display_name": user.get("display_name") or user["username"]},
+            [("Set-Cookie", authlib.session_cookie(token))],
+        )
 
     def log_message(self, fmt, *args):
         logging.info("%s %s", self.command, self.path)
