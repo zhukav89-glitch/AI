@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ПреОпКонтроль — виджет для gurupm.ru/preop-audit/</title>
+  <style>
+    body { font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #eef2f8; color: #0b2b3d; padding: 20px; margin: 0; }
+    .wrap { max-width: 1200px; margin: 0 auto; }
+    .panel { background: #fff; border-radius: 16px; padding: 20px; margin-bottom: 16px; box-shadow: 0 4px 16px rgba(15,23,42,.06); }
+    iframe { width: 100%; height: 900px; border: 1px solid #cbd5e1; border-radius: 12px; background: #fff; }
+    code { display: block; background: #f1f5f9; border-radius: 8px; padding: 12px; font-size: 12px; white-space: pre-wrap; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>ПреОпКонтроль</h1>
+    <div class="panel">
+      <h2>Встраивание на gurupm.ru/preop-audit/</h2>
+      <p>Виджет подключается к локальному серверу преоп-контроля. Вставьте на страницу:</p>
+      <code>&lt;iframe src="http://127.0.0.1:8080/" title="ПреОпКонтроль" style="width:100%;height:900px;border:0"&gt;&lt;/iframe&gt;</code>
+    </div>
+    <div class="panel">
+      <iframe id="preopFrame" src="/" title="ПреОпКонтроль — проверка предоперационного обследования"></iframe>
+    </div>
+  </div>
+</body>
+</html>
