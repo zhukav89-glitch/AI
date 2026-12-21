@@ -134,6 +134,8 @@ h2{font-size:17px;margin:0}
 .password-msg.ok{color:#166534}
 #reportBody{white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.55;max-height:640px;overflow:auto;margin:12px 0 0}
 .report-meta{font-size:13px;color:#5a6e85;margin-top:6px}
+.export-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:#5a6e85}
+.export-row .secondary:disabled{opacity:.5;cursor:wait}
 </style></head><body>
 <div class="wrap">
   <div class="topbar">
@@ -168,8 +170,15 @@ h2{font-size:17px;margin:0}
     <div id="historyList"></div>
   </section>
   <section class="panel hidden" id="reportPanel">
-    <div class="section-head"><h2 id="reportTitle">Отчёт</h2><button type="button" class="secondary" id="downloadReport">Скачать .md</button></div>
+    <div class="section-head"><h2 id="reportTitle">Отчёт</h2></div>
     <div class="report-meta" id="reportMeta"></div>
+    <div class="export-row"><span>Скачать отчёт:</span>
+      <button type="button" class="secondary export-report-btn" data-export-format="pdf">PDF</button>
+      <button type="button" class="secondary export-report-btn" data-export-format="csv">CSV</button>
+      <button type="button" class="secondary export-report-btn" data-export-format="xls">XLS</button>
+      <button type="button" class="secondary export-report-btn" data-export-format="docx">Word</button>
+      <button type="button" class="secondary" id="downloadReport">Markdown (.md)</button>
+    </div>
     <pre id="reportBody"></pre>
   </section>
 </div>
@@ -302,6 +311,42 @@ h2{font-size:17px;margin:0}
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  document.querySelectorAll('.export-report-btn').forEach((button) => {
+    button.onclick = async () => {
+      if (!currentReportId) return;
+      const format = button.dataset.exportFormat;
+      const original = button.textContent;
+      button.disabled = true;
+      button.textContent = '…';
+      try {
+        const response = await fetch('/api/history/' + encodeURIComponent(currentReportId) + '/export/' + encodeURIComponent(format));
+        if (response.status === 401) { window.location.assign('/'); return; }
+        if (!response.ok) {
+          let data = {};
+          try { data = await response.json(); } catch (ignored) {}
+          throw new Error(data.error || 'Не удалось скачать файл');
+        }
+        const blob = await response.blob();
+        let filename = 'preop-report-' + currentReportId + '.' + format;
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const match = disposition.match(/filename="?([^";]+)"?/i);
+        if (match) filename = match[1];
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (error) {
+        $('reportMeta').textContent = 'Ошибка экспорта: ' + error.message;
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    };
+  });
   $('logout').onclick = async () => {
     $('logout').disabled = true;
     try { await fetch('/api/logout', {method: 'POST'}); } finally { window.location.assign('/'); }

@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
 
 import auth as authlib                           # noqa: E402
+from exporters import export_report              # noqa: E402
 import history as history_store                  # noqa: E402
 from orchestrator import Orchestrator            # noqa: E402
 from settings import Settings                    # noqa: E402
@@ -72,6 +73,10 @@ pre{white-space:pre-wrap;font-family:inherit}
 .userbar .userlink:hover{text-decoration:underline}
 #logout{padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
 #logout:hover{background:#f1f5f9}
+.export-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:#5a6e85}
+.export-btn{padding:7px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
+.export-btn:hover{background:#f1f5f9}
+.export-btn:disabled{opacity:.45;cursor:default}
 </style></head><body><div class="wrap">
 <div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
@@ -105,11 +110,17 @@ pre{white-space:pre-wrap;font-family:inherit}
 <div class="tbl-wrap hidden" id="tab-table"></div>
 <pre class="hidden" id="tab-summary"></pre>
 <pre class="hidden" id="tab-json"></pre>
+<div class="export-row"><span>Скачать отчёт:</span>
+  <button type="button" class="export-btn" data-export-format="pdf" disabled>PDF</button>
+  <button type="button" class="export-btn" data-export-format="csv" disabled>CSV</button>
+  <button type="button" class="export-btn" data-export-format="xls" disabled>XLS</button>
+  <button type="button" class="export-btn" data-export-format="docx" disabled>Word</button>
+</div>
 <div class="note">Отчет вспомогательный. «Не найдено» = не найдено в загруженных документах. Решение принимает врач.</div>
 </div>
 </div></body>
 <script>
-let files=[];let comorbs=new Set();
+let files=[];let comorbs=new Set();let historyId=null;
 const $=id=>document.getElementById(id);
 function renderFiles(){$('fileList').innerHTML=files.map((f,i)=>`<li><span>${esc(f.name)} (${f.size<1048576?(f.size/1024).toFixed(0)+' КБ':(f.size/1048576).toFixed(1)+' МБ'})</span><span data-i="${i}" class="rm" style="cursor:pointer;color:#b91c1c">✕</span></li>`).join('');}
 $('fileInput').onchange=e=>{files.push(...e.target.files);renderFiles()};
@@ -142,6 +153,7 @@ $('run').onclick=async()=>{
   if(!files.length){alert('Прикрепите документы');return}
   const startedAt=Date.now();
   const progressText=()=>{const total=Math.floor((Date.now()-startedAt)/1000),m=Math.floor(total/60),s=String(total%60).padStart(2,'0');return 'Идёт обработка документов… прошло '+m+' мин '+s+' сек. Сканы могут обрабатываться несколько минут — не закрывайте вкладку.'};
+  historyId=null;document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=true});
   $('run').disabled=true;$('status').textContent=progressText();
   const timer=setInterval(()=>{$('status').textContent=progressText()},1000);
   try{
@@ -165,9 +177,26 @@ $('run').onclick=async()=>{
     const activeTab=(document.querySelector('.tab.on')||{dataset:{tab:'table'}}).dataset.tab;
     ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
     $('status').textContent='Готово. Документов: '+(j.docs||[]).length;
+    historyId=Number.isInteger(j.history_id)?j.history_id:null;
+    document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=!historyId});
   }catch(e){$('status').textContent='Ошибка: '+e.message}
   finally{clearInterval(timer);$('run').disabled=false;}
 };
+async function downloadExport(format,button){
+  if(!historyId)return;
+  const original=button.textContent;button.disabled=true;button.textContent='…';
+  try{
+    const r=await fetch(window.location.origin+'/api/history/'+historyId+'/export/'+format);
+    if(r.status===401){window.location.reload();return}
+    if(!r.ok){let d={};try{d=await r.json()}catch(ignored){}throw new Error(d.error||'Не удалось скачать файл')}
+    const blob=await r.blob();
+    let filename='preop-report-'+historyId+'.'+format;
+    const disp=r.headers.get('Content-Disposition')||'';const m=disp.match(/filename="?([^";]+)"?/i);if(m)filename=m[1];
+    const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){$('status').textContent='Ошибка экспорта: '+e.message}
+  finally{button.disabled=false;button.textContent=original}
+}
+document.querySelectorAll('.export-btn').forEach(btn=>{btn.onclick=()=>downloadExport(btn.dataset.exportFormat,btn)});
 $('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST'}); } finally { window.location.reload(); } };
 </script></html>"""
 
@@ -365,7 +394,10 @@ class Handler(BaseHTTPRequestHandler):
             if not username:
                 self._json(401, {"success": False, "error": "Требуется авторизация"})
                 return
-            raw_id = path[len("/api/history/"):]
+            export_match = re.fullmatch(
+                r"/api/history/(\d+)/export/(pdf|csv|xls|docx)", path
+            )
+            raw_id = export_match.group(1) if export_match else path[len("/api/history/"):]
             if not raw_id.isdigit():
                 self._json(404, {"success": False, "error": "Отчёт не найден"})
                 return
@@ -377,6 +409,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if item is None:
                 self._json(404, {"success": False, "error": "Отчёт не найден"})
+                return
+            if export_match:
+                fmt = export_match.group(2)
+                try:
+                    data, content_type, extension = export_report(item, fmt)
+                except Exception:
+                    logging.exception("report export error format=%s id=%s", fmt, raw_id)
+                    self._json(500, {"success": False,
+                                     "error": "Не удалось сформировать файл"})
+                    return
+                filename = "preop-report-{}.{}".format(item["id"], extension)
+                self._send(
+                    200, data, content_type,
+                    [("Content-Disposition", 'attachment; filename="{}"'.format(filename))],
+                )
                 return
             self._json(200, {"success": True, **item})
         elif path == "/api/health":
@@ -458,8 +505,9 @@ class Handler(BaseHTTPRequestHandler):
                 surgery_date_str=payload.get("surgery_date") or "",
                 comorbidity_keys=payload.get("comorbidities") or [],
             )
+            history_id = None
             try:
-                history_store.add_request(username, {
+                history_id = history_store.add_request(username, {
                     "direction": payload.get("direction") or "",
                     "operation": payload.get("operation") or "",
                     "anesthesia": payload.get("anesthesia") or "",
@@ -469,7 +517,10 @@ class Handler(BaseHTTPRequestHandler):
                 }, result)
             except Exception:
                 logging.exception("history save error")
-            self._json(200, result)
+            response_payload = dict(result)
+            if history_id is not None:
+                response_payload["history_id"] = history_id
+            self._json(200, response_payload)
         except Exception as e:
             logging.exception("analyze error")
             self._json(500, {"success": False, "error": "Ошибка обработки документа"})
