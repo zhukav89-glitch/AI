@@ -81,6 +81,8 @@ class Finding:
 DOC_TYPES = {
     # ключ: (заголовок, {термин: вес}) — специфичные фразы весят больше
     "ter":  {"title": "Осмотр терапевта",      "terms": {"врача-терапевт": 15, "терапевта первичный": 8, "осмотр терапевт": 5, "прием (осмотр": 2}},
+    "urol": {"title": "Осмотр уролога",         "terms": {"уролог": 8}},
+    "travm": {"title": "Осмотр травматолога-ортопеда", "terms": {"травматолог": 8, "ортопед": 6}},
     "anes": {"title": "Осмотр анестезиолога",  "terms": {"анестезиолог": 15, "наркоз": 3}},
     "oak":  {"title": "ОАК (развернутый)",     "terms": {"общий анализ крови": 3, "гематокрит": 2, "лейкоцит": 1, "гемоглобин": 1}},
     "oam":  {"title": "ОАМ",                   "terms": {"общий анализ мочи": 3, "микроскопия осадка мочи": 3, "удельный вес": 1}},
@@ -189,15 +191,19 @@ URINE_ANALYTES: Dict[str, Dict] = {
 }
 # OCR часто печатает «Не» латиницей («He обнаружено») и путает «о» с «с»/«0»
 # («He сбнаружено»); слово бывает обрезано краем ячейки («Не обнаруж»).
-QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р\w{0,3}ж\w*|отрицательн(?:о|ый|ая)|отр\.?(?=\s|$)|"
-                            r"[оo]бнаружен[оы]?|положительн(?:о|ый|ая)|следы|норма(?=\s|$|[.,;|])|"
+QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р\w{0,3}ж\w*|отриц\w*\.?|отр\.?(?=\s|$)|"
+                            r"[оo]бнаружен[оы]?|положительн(?:о|ый|ая)|следы|норм(?:а|\.)?(?=\s|$|[.,;|])|"
                             r"negative|positive)", re.I)
-NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отр", "negative", "неопред", "норма")
+NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр", "negative", "неопред", "норм")
 
 
 def _canon_qual(q: str) -> str:
     """Каноническая запись качественного результата (не меняет смысл)."""
     ql = q.lower().strip()
+    if ql.startswith("отриц"):
+        return "отрицательно"
+    if ql.startswith("норм"):
+        return "норма"
     if re.match(r"[нh][еe]\s*[оoсc0]б\w{1,3}р\w{0,3}ж", ql):
         return "не обнаружено"
     if ql.startswith(("обнаруж", "oбнаруж")):
@@ -321,6 +327,21 @@ def _flat(text: str) -> str:
     return re.sub(r"[ \t]*\n[ \t]*", " ", t)
 
 
+def _without_denials(text: str) -> str:
+    """Убирает анамнестические «ВИЧ/гепатиты отрицает» из классификации.
+
+    Упоминание исключений в осмотре уролога/травматолога не является
+    результатом лабораторного теста и не должно превращать осмотр в inf.
+    """
+    kept = []
+    for line in (text or "").splitlines():
+        if (re.search(r"отрица(?:ет|ют)", line, re.I)
+                and re.search(r"ВИЧ|гепатит|туберкул|венерич", line, re.I)):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 class DocumentParser:
     """Разбор одного документа: классификация, карточка, показатели."""
 
@@ -338,7 +359,13 @@ class DocumentParser:
         first = self._classify_by_header(first_flat)
         if first in self.CONSULT_TYPES or (doc.pages[0].source == "text_layer"
                                             and CONSULT_RX.search(first_flat)):
-            return [self.parse(name, doc)]
+            whole = self.parse(name, doc)
+            # В один PDF осмотра часто вшивают несколько отдельных lab-бланков
+            # (повторяющаяся шапка клиники). Их нельзя терять только потому,
+            # что первая страница — консультация.
+            attachments = (self._parse_text_layer_attachments(name, doc)
+                           if doc.source == "text_layer" else [])
+            return [whole] + attachments
         out = []
         for page in doc.pages:
             # Три разных бланка на одном листе: каждый со своей датой.
@@ -418,6 +445,77 @@ class DocumentParser:
             if len(d.source_pages) > 1 and "[стр." in d.name:
                 d.name = re.sub(r"\[стр\. \d+,", f"[стр. {d.source_pages[0]}–{d.source_pages[-1]},", d.name)
         return out
+
+    _CLINIC_MARKER_RX = re.compile(r"ООО\s*[«\"“]?\s*КЛИНИКА\s+ЭКСПЕРТ", re.I)
+    _ATTACHMENT_TYPES = LAB_TYPES | {"oam", "grp", "inf", "sif", "psa", "ddim", "ekg", "hba1c"}
+
+    def _parse_text_layer_attachments(self, name: str, doc: ExtractedDoc) -> List[Document]:
+        """Выделяет вшитые в текстовый PDF осмотра отдельные лабораторные бланки.
+
+        Граница нового бланка — повторная шапка «ООО КЛИНИКА ЭКСПЕРТ …».
+        Обычный текст осмотра при этом остаётся единым документом `whole`.
+        """
+        segments = []
+        current = []
+        for page in doc.pages:
+            text = page.text or ""
+            starts = [m.start() for m in self._CLINIC_MARKER_RX.finditer(text)]
+            if not starts:
+                if current:
+                    current.append((page.page, text))
+                continue
+            if starts[0] > 0:
+                current.append((page.page, text[:starts[0]]))
+            for index, start in enumerate(starts):
+                if current:
+                    segments.append(current)
+                end = starts[index + 1] if index + 1 < len(starts) else len(text)
+                current = [(page.page, text[start:end])]
+        if current:
+            segments.append(current)
+
+        attachments: List[Document] = []
+        for seg_index, segment in enumerate(segments):
+            chunks = [(number, chunk) for number, chunk in segment if chunk.strip()]
+            if not chunks:
+                continue
+            segment_text = "\n".join(chunk for _, chunk in chunks)
+            cut = re.search(r"(?im)^\s*(?:АНАМНЕЗ(?:\s+ЖИЗНИ)?|РЕКОМЕНДАЦИИ|ДИАГНОЗ\b)",
+                            segment_text)
+            prefix = segment_text[:cut.start()] if cut else segment_text
+            # Вложенный бланк заканчивается перед анамнезом/рекомендациями
+            # осмотра: хвост консультации не должен влиять на его тип/дату.
+            used = 0
+            pages = []
+            for number, chunk in chunks:
+                if used >= len(prefix):
+                    break
+                piece = chunk[:max(0, len(prefix) - used)]
+                if piece.strip():
+                    pages.append(PageText(number, piece, "text_layer"))
+                used += len(chunk) + 1
+            if not pages:
+                continue
+            part = self.parse(name, ExtractedDoc(name, pages))
+            if part.doc_type is None or part.doc_type in self.CONSULT_TYPES:
+                continue
+            if part.doc_type not in self._ATTACHMENT_TYPES:
+                continue
+            # Несколько типов на одном вложенном бланке (например, ВИЧ + сифилис):
+            # учитываем заголовочные типы только до анамнеза/рекомендаций, чтобы
+            # не принять упоминание обследования за результат.
+            extras = []
+            for header_type in self._header_types(_flat(prefix)):
+                if (header_type != part.doc_type
+                        and header_type in self._ATTACHMENT_TYPES
+                        and header_type not in extras):
+                    extras.append(header_type)
+            part.extra_types = extras
+            first_page, last_page = pages[0].page, pages[-1].page
+            span = str(first_page) if first_page == last_page else f"{first_page}–{last_page}"
+            part.name = f"{name} [стр. {span}, вложение {seg_index + 1}]"
+            attachments.append(part)
+        return attachments
 
     def parse(self, name: str, doc: ExtractedDoc) -> Document:
         full = unicodedata.normalize("NFKC", doc.full_text)
@@ -519,7 +617,7 @@ class DocumentParser:
         # --- Классификация ---
         # 1) по заголовку: специфичная фраза, встретившаяся РАНЬШЕ ВСЕХ в тексте
         #    (защита от «осмотр терапевта» в рекомендациях анестезиолога и т.п.)
-        flat = _flat(full)
+        flat = _flat(_without_denials(full))
         d.doc_type = self._classify_by_header(flat)
         # 2) фолбэк: взвешенные термины по всему тексту
         if d.doc_type is None:
@@ -585,6 +683,8 @@ class DocumentParser:
         # ключ -> регэксп заголовочной фразы (ищем в начале документа)
         "anes": r"(?:осмотр[а]?|при[её]м)[^\n]{0,80}анестезиолог",
         "ter":  r"(?:осмотр|при[её]м)[^\n]{0,80}терапевт",
+        "urol": r"(?:осмотр|при[её]м)[^\n]{0,100}уролог|врач[а-яё-]*\s+уролог",
+        "travm": r"травматолог|ортопед",
         "gyn":  r"(?:осмотр|при[её]м)[^\n]{0,100}гинеколог",
         "bca":  r"сосудов\s+шеи|брахиоцефальн|\bбца\b|экстракраниальн",
         "uzdg": r"дуплексное сканирование(?!\W+(?:брахиоцеф|сосудов\s+шеи|экстракран|артерий))|уздс|\bвен\s+нижних\s+конечност",
@@ -600,7 +700,9 @@ class DocumentParser:
         "oak":  r"общий анализ крови|клинический анализ крови|гематологическ\w*\s+исследован",
         "bio":  r"би[оo]?[хxч]имическ\w*\s+(?:исследован|неследован|анализ)",
         "oam":  r"анализ\W{0,3}моч[и]?|осадка\s+мочи",
-        "coag": r"коагулограмма|исследование системы гемостаза",
+        "coag": r"коагулограмма|исследование системы гемостаза|антитромбин",
+        "elec": r"электролит|калий\s*\([КK]\+?\)|натрий\s*\([Nn]a\+?\)",
+        "ddim": r"\b[ДD][-\s]?димер\b",
         "sif":  r"сифилис|трепонем|treponema|pallidum",
         "inf":  r"гепатит|\bвич\b|\bhiv\b|hbsag|anti-?hcv",
     }
@@ -608,6 +710,7 @@ class DocumentParser:
     @classmethod
     def _header_types(cls, full: str) -> List[str]:
         """Все типы, чьи заголовочные фразы встречаются в тексте (по порядку)."""
+        full = _without_denials(full)
         hits = []
         for key, pat in cls.HEADER_PATTERNS.items():
             m = re.search(pat, full, re.I)
@@ -620,6 +723,7 @@ class DocumentParser:
     @classmethod
     def _classify_by_header(cls, full: str) -> Optional[str]:
         """Тип по самой ранней заголовочной фразе в первых 2000 символах."""
+        full = _without_denials(full)
         head = full[:2000]
         # Рекомендации и анамнез не являются выполненными обследованиями.
         head = re.split(r"ЖАЛОБЫ|АНАМНЕЗ|РЕКОМЕНДАЦИИ", head, maxsplit=1, flags=re.I)[0]

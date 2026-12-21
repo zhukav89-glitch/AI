@@ -33,7 +33,7 @@ class Settings:
     ocr_conf_threshold: int = 90          # порог уверенности OCR (0-100)
     max_file_size_mb: int = 20
     max_files: int = 25
-    max_pdf_pages: int = 15
+    max_pdf_pages: int = 30
     protocol_version: str = "Приказ №41-ОД, ред. 1.0"
     host: str = "127.0.0.1"               # доступ только изнутри сети
     port: int = 8080
@@ -56,7 +56,7 @@ class Settings:
             ocr_conf_threshold=int(os.getenv("OCR_CONF_THRESHOLD", "90")),
             max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "20")),
             max_files=int(os.getenv("MAX_FILES", "25")),
-            max_pdf_pages=int(os.getenv("MAX_PDF_PAGES", "15")),
+            max_pdf_pages=int(os.getenv("MAX_PDF_PAGES", "30")),
             protocol_version=os.getenv("PROTOCOL_VERSION", "Приказ №41-ОД, ред. 1.0"),
             host=os.getenv("HOST", "127.0.0.1"),
             port=int(os.getenv("PORT", "8080")),

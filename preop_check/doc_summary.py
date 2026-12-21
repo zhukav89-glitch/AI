@@ -20,16 +20,34 @@ def _lines(text: str) -> List[str]:
     for raw in (text or "").splitlines():
         line = re.sub(r"\s+", " ", raw).strip()
         if line:
+            if re.fullmatch(r"\[стр\.\s*\d+\]", line):
+                continue  # служебный маркер страницы не является границей текста
             result.append(line)
     return result
 
 
-def _shorten(text: str, limit: int = 700) -> str:
+def _shorten(text: str, limit: int = 1400) -> str:
     text = _clean(text)
     if len(text) <= limit:
         return text
-    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    raw = text[:limit]
+    # Не обрывать заключение посередине фразы, если перед лимитом есть конец
+    # предложения. Иначе — по границе слова.
+    ends = list(re.finditer(r"[.!?](?=\s)", raw))
+    if ends and ends[-1].end() >= int(limit * 0.55):
+        return raw[:ends[-1].end()].rstrip()
+    cut = raw.rsplit(" ", 1)[0].rstrip(" ,;:-")
     return cut + "…"
+
+
+def _clinical_prefix(text: str) -> str:
+    """Только часть до анамнеза/рекомендаций/диагноза — без бытовых отрицаний."""
+    kept = []
+    for line in _lines(text):
+        if re.match(r"^(?:АНАМНЕЗ|РЕКОМЕНДАЦИИ|ДИАГНОЗ\b)", line, re.I):
+            break
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _status_value(raw: str) -> str:
@@ -48,21 +66,24 @@ def _status_value(raw: str) -> str:
 
 
 STATUS_RX = re.compile(
-    r"(отриц\w*|положит\w*|не\s+обнаруж\w*|обнаруж\w*|не\s*реактив\w*|реактивн?\w*)",
+    r"(не\s+обнаруж\w*|отрицательн\w*|отриц\.|положительн\w*|положит\.|"
+    r"не\s*реактив\w*|реактивн?\w*|обнаружен[оы]?)",
     re.I,
 )
 
 
 def _marker_status(lines: List[str], marker_rx: str) -> Optional[str]:
-    """Ищет значение качественного теста в строке с маркером или 1–2 строках ниже."""
+    """Ищет значение теста в строке маркера или следующих строках (переносы OCR)."""
     rx = re.compile(marker_rx, re.I)
     for index, line in enumerate(lines):
         if not rx.search(line):
             continue
-        for candidate in [line] + lines[index + 1:index + 3]:
-            match = STATUS_RX.search(candidate)
-            if match:
-                return _status_value(match.group(1))
+        window = " ".join(lines[index:index + 5])
+        match = STATUS_RX.search(window)
+        if match:
+            value = _status_value(match.group(1))
+            if value:
+                return value
     return None
 
 
@@ -70,21 +91,24 @@ def group_summary(text: str) -> str:
     """Группа крови, Rh, фенотип/Kell и аллоиммунные антитела."""
     parts: List[str] = []
     group = re.search(
-        r"Группа\s+крови\s*(?:[:\-–—]\s*|\s+)"
+        r"Группа\s+крови(?:\s*\(\d+\))?\s*(?:[:\-–—]\s*)?"
         r"([ABАВ0ОO]{1,3}\s*\(\s*[0IVXА-ЯA-Za-zivx]{1,5}\s*\))",
         text, re.I,
     )
     if group:
         parts.append("Группа крови: " + _clean(group.group(1)))
-    rh = re.search(
-        r"Резус(?:\s*[- ]?\s*фактор|\s+принадлежность)?\s*[:\-–—]?\s*"
-        r"([^\n]{1,70})",
-        text, re.I,
-    )
-    if rh:
-        value = _clean(rh.group(1))
-        if value and not re.match(r"^(?:фактор|принадлежность)$", value, re.I):
-            parts.append("Резус-фактор: " + value)
+    group_lines = _lines(text)
+    for index, line in enumerate(group_lines):
+        match = re.match(r"Резус(?:\s*[- ]?\s*фактор|\s+принадлежность)?\b(.*)$", line, re.I)
+        if not match:
+            continue
+        tail = re.sub(r"^\s*[:\-–—]*\s*RH\d+[^\s]*", "", match.group(1), flags=re.I)
+        tail = _clean(tail).lstrip(" :-–—")
+        if not tail and index + 1 < len(group_lines):
+            tail = _clean(group_lines[index + 1])
+        if tail and len(tail) <= 70 and not re.search(r"^(?:фактор|принадлежность)$", tail, re.I):
+            parts.append("Резус-фактор: " + tail)
+        break
     phenotype = re.search(
         r"(?:Фенотип\w*\s+эритроцитов|Фенотип\w*)\s*[:\-–—]?\s*"
         r"([^\n]+(?:\n\s*\([^\n]+\))?)",
@@ -109,14 +133,14 @@ def group_summary(text: str) -> str:
 
 def infection_summary(text: str) -> str:
     """Качественные результаты ВИЧ, HBsAg и anti-HCV (в т.ч. из OCR-строк)."""
-    lines = _lines(text)
+    lines = _lines(_clinical_prefix(text))
     parts: List[str] = []
     hiv = _marker_status(lines, r"(?:\bВИЧ\b|HIV)")
     if hiv:
         parts.append("ВИЧ: " + hiv)
     hbsag = _marker_status(
         lines,
-        r"(?:HBsAg|HBs\s*Ag|HBs-?антиген|Гепатит\s*[ВB]\b|антиген\w*\s+гепатита\s*[ВB])",
+        r"(?:H[ВB]sAg|HBs\s*Ag|HBs-?антиген|Гепатит\s*[ВB]\b|антиген\w*\s+гепатита\s*[ВB])",
     )
     if hbsag:
         parts.append("HBsAg: " + hbsag)
@@ -133,7 +157,7 @@ def infection_summary(text: str) -> str:
 
 
 def syphilis_summary(text: str) -> str:
-    lines = _lines(text)
+    lines = _lines(_clinical_prefix(text))
     parts: List[str] = []
     trep = _marker_status(
         lines,
@@ -191,7 +215,7 @@ def ecg_summary(text: str) -> str:
     lines = _lines(text)
     conclusion = _conclusion_lines(lines)
     if conclusion:
-        return "Заключение: " + _shorten(conclusion, 600)
+        return "Заключение: " + _shorten(conclusion, 1000)
     parts = []
     rhythm = re.search(r"\bРитм\s*[:\-–—]?\s*([^\n.;]+)", text, re.I)
     if rhythm:
@@ -219,7 +243,7 @@ def therapist_summary(text: str) -> str:
             block.append(following)
         value = _clean(" ".join(block))
         if value:
-            return "Толерантность к оперативному лечению: " + _shorten(value, 600)
+            return "Толерантность к оперативному лечению: " + _shorten(value, 1600)
     return ""
 
 
@@ -249,14 +273,14 @@ def anesthesia_summary(text: str) -> str:
     if asa:
         parts.append("ASA: " + _clean(asa.group(1)).upper())
     result = "; ".join(dict.fromkeys(part for part in parts if part))
-    return _shorten(result, 800)
+    return _shorten(result, 1200)
 
 
 def generic_summary(text: str) -> str:
     lines = _lines(text)
     conclusion = _conclusion_lines(lines)
     if conclusion:
-        return "Заключение: " + _shorten(conclusion, 650)
+        return "Заключение: " + _shorten(conclusion, 1600)
     for index, line in enumerate(lines):
         match = re.match(
             r"^(?:Результат\s+(?:цитологического\s+)?исследования|Цитограмма)\s*[:\-–—]?\s*(.*)$",
@@ -270,7 +294,7 @@ def generic_summary(text: str) -> str:
                 block.append(following)
             value = _clean(" ".join(block))
             if value:
-                return _shorten(value, 650)
+                return _shorten(value, 1400)
     return ""
 
 
