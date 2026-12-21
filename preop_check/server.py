@@ -95,7 +95,7 @@ pre{white-space:pre-wrap;font-family:inherit}
 <script>
 let files=[];let comorbs=new Set();
 const $=id=>document.getElementById(id);
-function renderFiles(){$('fileList').innerHTML=files.map((f,i)=>`<li><span>${f.name} (${(f.size/1048576).toFixed(1)} МБ)</span><span data-i="${i}" class="rm" style="cursor:pointer;color:#b91c1c">✕</span></li>`).join('');}
+function renderFiles(){$('fileList').innerHTML=files.map((f,i)=>`<li><span>${esc(f.name)} (${f.size<1048576?(f.size/1024).toFixed(0)+' КБ':(f.size/1048576).toFixed(1)+' МБ'})</span><span data-i="${i}" class="rm" style="cursor:pointer;color:#b91c1c">✕</span></li>`).join('');}
 $('fileInput').onchange=e=>{files.push(...e.target.files);renderFiles()};
 const drop=$('drop');
 drop.onclick=()=>$('fileInput').click();
@@ -140,6 +140,8 @@ $('run').onclick=async()=>{
     $('tab-table').innerHTML=mdTable(tblStart>=0?summary.slice(tblStart,tblEnd>0?tblEnd:undefined):summary);
     $('tab-summary').textContent=summary;
     $('tab-json').textContent=JSON.stringify(j.audit||j,null,2);
+    const activeTab=(document.querySelector('.tab.on')||{dataset:{tab:'table'}}).dataset.tab;
+    ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
     $('status').textContent='Готово. Документов: '+(j.docs||[]).length;
   }catch(e){$('status').textContent='Ошибка: '+e.message}
   $('run').disabled=false;
