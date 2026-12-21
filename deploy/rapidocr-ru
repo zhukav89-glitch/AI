@@ -1,0 +1,58 @@
+#!/opt/rapidocr-venv/bin/python
+# -*- coding: utf-8 -*-
+"""RapidOCR для русского текста: PP-OCRv5 cyrillic mobile (ONNX Runtime, CPU).
+
+Использование:
+  rapidocr-ru IMAGE
+  rapidocr-ru --scores IMAGE
+  rapidocr-ru --json IMAGE
+
+На VPS с 1 ГБ RAM размер входного изображения ограничен 1600 px по большей
+стороне (PREOP_RAPIDOCR_MAX_SIDE_LEN): это заметно снижает пик памяти ONNX
+Runtime. Модель распознавания остаётся прежней — кириллическая PP-OCRv5 mobile.
+"""
+import argparse
+import json
+import os
+import sys
+
+from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+MAX_SIDE_LEN = int(os.getenv("PREOP_RAPIDOCR_MAX_SIDE_LEN", "1600"))
+PARAMS = {
+    "Global.log_level": "warning",
+    "Global.max_side_len": MAX_SIDE_LEN,
+    "Rec.lang_type": LangRec.CYRILLIC,
+    "Rec.ocr_version": OCRVersion.PPOCRV5,
+    "Rec.model_type": ModelType.MOBILE,
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="RapidOCR Russian (Cyrillic PP-OCRv5 mobile, CPU)")
+    parser.add_argument("image", help="путь к изображению (PNG/JPG)")
+    parser.add_argument("--scores", action="store_true", help="показать уверенность распознавания")
+    parser.add_argument("--json", action="store_true", help="вывести полный JSON RapidOCR")
+    args = parser.parse_args()
+    engine = RapidOCR(params=PARAMS)
+    result = engine(args.image)
+    if args.json:
+        payload = result.to_json()
+        if not isinstance(payload, str):
+            payload = json.dumps(payload, ensure_ascii=False, indent=2)
+        print(payload)
+    else:
+        texts = result.txts or ()
+        scores = result.scores or ()
+        if args.scores:
+            for index, text in enumerate(texts):
+                score = scores[index] if index < len(scores) else 0.0
+                print("{:.3f}\t{}".format(float(score), text))
+        else:
+            for text in texts:
+                print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

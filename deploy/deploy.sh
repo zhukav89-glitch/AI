@@ -54,6 +54,13 @@ chown root:root "$AUTH_DIR/auth.env"
 chmod 0600 "$AUTH_DIR/auth.env"
 install -m 0644 -o root -g root deploy/preop-check.service "/etc/systemd/system/$SERVICE.service"
 
+# RapidOCR установлен отдельно от приложения (собственный venv на VPS).
+# При его наличии обновляем обёртку с ограничением размера изображения для 1 ГБ RAM.
+if [[ -x /opt/rapidocr-venv/bin/python ]]; then
+  install -m 0755 -o root -g root deploy/rapidocr-ru /opt/rapidocr-venv/bin/rapidocr-ru
+  ln -sfn /opt/rapidocr-venv/bin/rapidocr-ru /usr/local/bin/rapidocr-ru
+fi
+
 # Once a certificate exists, install the HTTPS reverse proxy configuration.
 # Initial issuance is done separately (see DEPLOYMENT.md).
 if command -v nginx >/dev/null 2>&1 && [[ -s "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]]; then

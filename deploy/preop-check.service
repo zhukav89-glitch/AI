@@ -18,6 +18,7 @@ EnvironmentFile=/etc/preop-check/auth.env
 ExecStart=/opt/preop-check/.venv/bin/python /opt/preop-check/preop_check/server.py
 Restart=on-failure
 RestartSec=3
+OOMPolicy=continue
 TimeoutStopSec=15
 UMask=0077
 NoNewPrivileges=true

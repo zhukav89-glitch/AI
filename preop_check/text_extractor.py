@@ -121,6 +121,7 @@ class TextExtractor:
             pix = page.get_pixmap(matrix=pymupdf.Matrix(3, 3))
             img_bytes = pix.tobytes("png")
             pt = self._image_to_page(i + 1, img_bytes)
+            del pix, img_bytes
             if pt:
                 doc.pages.append(pt)
             else:
@@ -143,6 +144,25 @@ class TextExtractor:
         return os.getenv(name, "1").strip().lower() not in (
             "0", "false", "no", "off", ""
         )
+
+    @staticmethod
+    def _release_unused_memory():
+        """Возвращает освобождённую heap-память ОС перед тяжёлым дочерним OCR.
+
+        На VPS 1 ГБ RAM: Python/glibc после многопроходного Pillow/PyMuPDF OCR
+        может держать десятки-сотни МБ в аренах, хотя объекты уже не нужны.
+        """
+        try:
+            import gc
+            gc.collect()
+            if os.name == "posix":
+                import ctypes
+                libc = ctypes.CDLL(None)
+                trim = getattr(libc, "malloc_trim", None)
+                if trim is not None:
+                    trim(0)
+        except Exception:
+            pass
 
     @staticmethod
     def _ocrmypdf_fallback_enabled() -> bool:
@@ -233,6 +253,8 @@ class TextExtractor:
                         pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(3, 3))
                         image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
                         pix.save(image_path)
+                        del pix
+                        self._release_unused_memory()
                         text = self._rapidocr_text_from_file(exe, image_path, tmp, env)
                         if text:
                             results[index] = text
@@ -369,7 +391,9 @@ class TextExtractor:
         pending = [i for i in page_indices if (i + 1) not in doc.rechecked_pages]
         if not pending:
             return 0
+        self._release_unused_memory()
         rapid = self._rapidocr_candidates(pdf, pending)
+        self._release_unused_memory()
         ocr = self._ocrmypdf_candidates(pdf, pending)
         changed = 0
         for index in pending:
