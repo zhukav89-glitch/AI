@@ -7,7 +7,11 @@
 к источнику (страница + смещение в тексте).
 """
 import logging
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -73,6 +77,7 @@ class ExtractedDoc:
 class TextExtractor:
     MIN_TEXT_LAYER_CHARS = 40   # меньше — считаем слой пустым и делаем OCR
     OCR_TIMEOUT = 180           # секунд на одно чтение страницы
+    OCRMYPDF_TIMEOUT = 900      # общий предохранитель для резервного прохода OCRmyPDF
 
     def __init__(self, settings=None):
         self.settings = settings
@@ -118,8 +123,102 @@ class TextExtractor:
                 if not doc.ocr_error:
                     doc.ocr_error = self._last_ocr_error or "OCR вернул пустой результат"
                 doc.pages.append(PageText(page=i + 1, text="", source="none"))
+        poor_pages = [i for i, page in enumerate(doc.pages)
+                      if page.source == "ocr" and self._is_poor(page)]
+        if poor_pages:
+            self._try_ocrmypdf_fallback(doc, pdf, poor_pages)
         pdf.close()
         return doc
+
+    # ---------- Резервный проход OCRmyPDF для слабо распознанных сканов ----------
+    @staticmethod
+    def _ocrmypdf_fallback_enabled() -> bool:
+        return os.getenv("PREOP_OCRMYPDF_FALLBACK", "1").strip().lower() not in (
+            "0", "false", "no", "off", ""
+        )
+
+    @staticmethod
+    def _ocrmypdf_candidate_better(old_text: str, new_text: str) -> bool:
+        """Консервативно принимает кандидат OCRmyPDF только при явном выигрыше."""
+        old = (old_text or "").strip()
+        new = (new_text or "").strip()
+        if len(new) < 20:
+            return False
+        old_cyr = TextExtractor._cyr_count(old)
+        new_cyr = TextExtractor._cyr_count(new)
+        old_alnum = sum(1 for ch in old if ch.isalnum())
+        new_alnum = sum(1 for ch in new if ch.isalnum())
+        if new_cyr < 10:
+            return False
+        if old_cyr < 10:
+            return new_alnum >= max(10, int(old_alnum * 0.8))
+        return (new_cyr >= old_cyr * 1.35 + 5
+                and new_alnum >= int(old_alnum * 0.8))
+
+    def _try_ocrmypdf_fallback(self, doc: ExtractedDoc, pdf, poor_pages: List[int]):
+        if not self._ocrmypdf_fallback_enabled():
+            return
+        exe = shutil.which("ocrmypdf")
+        if not exe:
+            log.info("OCRmyPDF не установлен — резервный проход пропущен")
+            return
+        lang = self.settings.ocr_lang if self.settings else "rus+eng"
+        timeout = min(3600, max(self.OCRMYPDF_TIMEOUT, 180 * len(poor_pages)))
+        try:
+            with tempfile.TemporaryDirectory(prefix="preop-ocrmypdf-") as tmp:
+                source_path = os.path.join(tmp, "pages.pdf")
+                output_path = os.path.join(tmp, "ocr.pdf")
+                subset = pymupdf.open()
+                for index in poor_pages:
+                    subset.insert_pdf(pdf, from_page=index, to_page=index)
+                subset.save(source_path, garbage=3, deflate=True)
+                subset.close()
+                cmd = [
+                    exe, "--quiet", "--force-ocr", "--rotate-pages",
+                    "--output-type", "pdf", "--optimize", "0", "--jobs", "1",
+                    "--tesseract-timeout", str(self.OCR_TIMEOUT), "-l", lang,
+                ]
+                if shutil.which("unpaper"):
+                    cmd[2:2] = ["--deskew", "--clean"]
+                cmd.extend([source_path, output_path])
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                env["XDG_CACHE_HOME"] = os.path.join(tmp, "cache")
+                os.makedirs(env["XDG_CACHE_HOME"], exist_ok=True)
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=timeout, env=env, check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
+                    log.warning("OCRmyPDF fallback завершился с кодом %s: %s", proc.returncode, detail)
+                    return
+                candidate = pymupdf.open(output_path)
+                if len(candidate) != len(poor_pages):
+                    log.warning("OCRmyPDF fallback вернул %s страниц вместо %s",
+                                len(candidate), len(poor_pages))
+                    candidate.close()
+                    return
+                replaced = 0
+                for position, page_index in enumerate(poor_pages):
+                    text = (candidate[position].get_text("text", sort=True) or "").strip()
+                    old = doc.pages[page_index]
+                    if not self._ocrmypdf_candidate_better(old.text, text):
+                        continue
+                    doc.pages[page_index] = PageText(
+                        page=old.page, text=text, source="ocr", confidence=None,
+                        alt_text=(old.text or "").strip() or None, skew=old.skew,
+                    )
+                    replaced += 1
+                    log.info("OCRmyPDF fallback: страница %s стала основной (%s символов Cyrillic)",
+                             old.page, self._cyr_count(text))
+                candidate.close()
+                if replaced and all(page.text.strip() for page in doc.pages):
+                    doc.ocr_error = None
+        except subprocess.TimeoutExpired:
+            log.warning("OCRmyPDF fallback: превышен таймаут %s сек", timeout)
+        except Exception as exc:
+            log.warning("OCRmyPDF fallback: %s: %s", type(exc).__name__, exc)
 
     # ---------- Изображение ----------
     def _from_image(self, name: str, data: bytes) -> ExtractedDoc:
