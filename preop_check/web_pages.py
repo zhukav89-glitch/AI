@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""HTML-страницы регистрации и личного кабинета (без внешних ресурсов)."""
+
+BASE_CSS = """
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:#0b2b3d;background:#eef2f8}
+a{color:#1e4fa3}
+.center{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{width:100%;max-width:460px;background:#fff;border-radius:20px;padding:32px;box-shadow:0 18px 50px rgba(15,23,42,.12)}
+.brand{font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#2a5298;margin-bottom:18px}
+h1{font-size:26px;line-height:1.2;margin:0 0 10px}
+.lead{font-size:14px;line-height:1.5;color:#5a6e85;margin:0 0 22px}
+label{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}
+input{width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;outline:none}
+input:focus{border-color:#2a5298;box-shadow:0 0 0 3px rgba(42,82,152,.15)}
+.hint{font-size:12px;color:#5a6e85;margin-top:5px}
+button.primary{width:100%;margin-top:20px;padding:12px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#1e3c72,#2a5298);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+button.primary:disabled{opacity:.55;cursor:wait}
+.secondary{padding:7px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
+.secondary:hover{background:#f1f5f9}
+.msg{min-height:20px;margin-top:14px;color:#b42318;font-size:13px;line-height:1.4}
+.alt{margin:18px 0 0;font-size:13px;color:#5a6e85}
+.note{margin:20px 0 0;font-size:12px;line-height:1.5;color:#5a6e85}
+"""
+
+REGISTER_HTML = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Регистрация — ПреОпКонтроль</title>
+<style>""" + BASE_CSS + """</style></head><body>
+<div class="center"><main class="card">
+  <div class="brand">ПреОпКонтроль</div>
+  <h1>Регистрация</h1>
+  <p class="lead">Создайте учётную запись сотрудника. Логин и имя будут видны только в вашем личном кабинете и в интерфейсе приложения.</p>
+  <form id="registerForm" novalidate>
+    <label for="username">Логин</label>
+    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required>
+    <div class="hint">3–32 символа: латинские буквы в нижнем регистре, цифры, точка, дефис или подчёркивание.</div>
+    <label for="display_name">Имя для отображения</label>
+    <input id="display_name" name="display_name" type="text" autocomplete="name" maxlength="100" placeholder="Например: Иванов И. И.">
+    <label for="password">Пароль</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required>
+    <div class="hint">Не менее 12 символов; желательно сочетать буквы разного регистра, цифры и спецсимволы.</div>
+    <label for="password2">Повторите пароль</label>
+    <input id="password2" name="password2" type="password" autocomplete="new-password" required>
+    <button type="submit" class="primary" id="registerBtn">Зарегистрироваться</button>
+    <div id="registerMsg" class="msg" role="alert"></div>
+  </form>
+  <p class="alt">Уже есть аккаунт? <a href="/">Войти</a></p>
+  <p class="note">MVP. Сервис не заменяет консультацию врача. Не используйте общий пароль для нескольких сотрудников. В логине и имени не указывайте данные пациентов.</p>
+</main></div>
+<script>
+(() => {
+  const form = document.getElementById('registerForm');
+  const username = document.getElementById('username');
+  const displayName = document.getElementById('display_name');
+  const password = document.getElementById('password');
+  const password2 = document.getElementById('password2');
+  const btn = document.getElementById('registerBtn');
+  const msg = document.getElementById('registerMsg');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    msg.textContent = '';
+    const user = username.value.trim().toLowerCase();
+    if (!user || !password.value) {
+      msg.textContent = 'Заполните обязательные поля';
+      return;
+    }
+    if (password.value !== password2.value) {
+      msg.textContent = 'Пароли не совпадают';
+      password2.value = '';
+      password2.focus();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const response = await fetch('/api/register', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username: user, display_name: displayName.value.trim(), password: password.value})
+      });
+      let data = {};
+      try { data = await response.json(); } catch (ignored) {}
+      if (!response.ok || !data.success) {
+        if (response.status === 429) throw new Error('Слишком много попыток регистрации. Повторите через минуту.');
+        throw new Error(data.error || 'Не удалось зарегистрироваться');
+      }
+      window.location.assign('/account');
+    } catch (error) {
+      msg.textContent = error.message || 'Не удалось зарегистрироваться';
+      password.value = '';
+      password2.value = '';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+})();
+</script>
+</body></html>"""
+
+ACCOUNT_HTML = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Личный кабинет — ПреОпКонтроль</title>
+<style>""" + BASE_CSS + """
+body{padding:20px}
+.wrap{max-width:1100px;margin:0 auto}
+.topbar{display:flex;justify-content:flex-end;align-items:center;gap:12px;font-size:13px;color:#5a6e85;margin-bottom:14px;flex-wrap:wrap}
+.topbar .back{margin-right:auto;text-decoration:none;font-weight:600}
+#logout{padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
+h1{font-size:24px;margin:0 0 4px}
+.sub{color:#5a6e85;font-size:13px;margin:0 0 16px;line-height:1.5}
+.panel{background:#fff;border-radius:16px;padding:20px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,23,42,.06)}
+.profile{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
+.profile div{display:flex;flex-direction:column;gap:3px}
+.profile span{font-size:12px;color:#5a6e85}
+.profile strong{font-size:15px;font-weight:600}
+.section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px}
+h2{font-size:17px;margin:0}
+.status{font-size:13px;color:#5a6e85;min-height:20px;margin:4px 0 10px}
+.history-item{border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-top:10px;background:#fbfdff}
+.history-top{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:8px}
+.history-date{font-size:13px;color:#5a6e85}
+.history-id{font-weight:700;color:#0b2b3d;margin-left:6px}
+.badge{display:inline-block;padding:4px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#e8eef8;color:#1e3c72}
+.history-fields{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:#364c63;margin-bottom:6px}
+.files{font-size:12px;color:#5a6e85;word-break:break-word;margin-bottom:10px}
+.hidden{display:none}
+#reportBody{white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.55;max-height:640px;overflow:auto;margin:12px 0 0}
+.report-meta{font-size:13px;color:#5a6e85;margin-top:6px}
+</style></head><body>
+<div class="wrap">
+  <div class="topbar">
+    <a class="back" href="/">← К проверке обследования</a>
+    <span>Вы вошли как <strong>__DISPLAY_NAME__</strong> (<span>@__USERNAME__</span>)</span>
+    <button type="button" id="logout">Выйти</button>
+  </div>
+  <h1>Личный кабинет</h1>
+  <p class="sub">История ваших запросов и сформированные отчёты. Другие пользователи не видят вашу историю.</p>
+  <section class="panel profile">
+    <div><span>Логин</span><strong>@__USERNAME__</strong></div>
+    <div><span>Имя</span><strong>__DISPLAY_NAME__</strong></div>
+    <div><span>Дата регистрации</span><strong><time data-utc="__CREATED_AT__">__CREATED_AT__</time></strong></div>
+  </section>
+  <section class="panel">
+    <div class="section-head"><h2>История запросов</h2><button type="button" class="secondary" id="refreshHistory">Обновить</button></div>
+    <div class="status" id="historyMsg">Загрузка…</div>
+    <div id="historyList"></div>
+  </section>
+  <section class="panel hidden" id="reportPanel">
+    <div class="section-head"><h2 id="reportTitle">Отчёт</h2><button type="button" class="secondary" id="downloadReport">Скачать .md</button></div>
+    <div class="report-meta" id="reportMeta"></div>
+    <pre id="reportBody"></pre>
+  </section>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let currentReport = '';
+  let currentReportId = null;
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+    }[ch]));
+  }
+  function formatDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value || '—';
+    return date.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  function formatUtcElements(root) {
+    root.querySelectorAll('time[data-utc]').forEach((el) => { el.textContent = formatDate(el.dataset.utc); });
+  }
+  function badgeClass(status) {
+    const value = String(status || '').toUpperCase();
+    if (value.includes('ОТЧЕТ ГОТОВ')) return 'badge ok';
+    if (value.includes('НЕПОЛНОЕ')) return 'badge warn';
+    return 'badge';
+  }
+  async function loadHistory() {
+    $('historyMsg').textContent = 'Загрузка…';
+    const response = await fetch('/api/history', {headers: {'Accept': 'application/json'}});
+    if (response.status === 401) { window.location.assign('/'); return; }
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.error || 'Не удалось загрузить историю');
+    renderHistory(data.items || []);
+  }
+  function renderHistory(items) {
+    const box = $('historyList');
+    box.innerHTML = '';
+    if (!items.length) {
+      $('historyMsg').textContent = 'Запросов пока нет. Вернитесь в приложение, чтобы выполнить первую проверку.';
+      return;
+    }
+    $('historyMsg').textContent = 'Найдено запросов: ' + items.length;
+    for (const item of items) {
+      const files = (item.files || []).map((file) => esc(file.name)).join(', ') || '—';
+      const card = document.createElement('article');
+      card.className = 'history-item';
+      card.innerHTML =
+        '<div class="history-top">' +
+          '<div class="history-date"><time data-utc="' + esc(item.created_at) + '">' + esc(formatDate(item.created_at)) + '</time><span class="history-id">№' + esc(item.id) + '</span></div>' +
+          '<span class="' + badgeClass(item.status) + '">' + esc(item.status || '—') + '</span>' +
+        '</div>' +
+        '<div class="history-fields">' +
+          '<span><b>Направление:</b> ' + esc(item.direction || '—') + '</span>' +
+          '<span><b>Операция:</b> ' + esc(item.operation || '—') + '</span>' +
+          '<span><b>Дата операции:</b> ' + esc(item.surgery_date || '—') + '</span>' +
+        '</div>' +
+        '<div class="files">Файлы (' + esc(item.file_count) + '): ' + files + '</div>' +
+        '<button type="button" class="secondary" data-report-id="' + esc(item.id) + '">Открыть отчёт</button>';
+      box.appendChild(card);
+    }
+  }
+  async function openReport(id) {
+    const response = await fetch('/api/history/' + encodeURIComponent(id), {headers: {'Accept': 'application/json'}});
+    if (response.status === 401) { window.location.assign('/'); return; }
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.error || 'Отчёт не найден');
+    currentReport = (data.result && data.result.report_markdown) || '';
+    currentReportId = data.id;
+    $('reportTitle').textContent = 'Отчёт №' + data.id + ' от ' + formatDate(data.created_at);
+    $('reportMeta').textContent = 'Файлов: ' + data.file_count + ' · ' + (data.operation || 'операция не указана') + ' · ' + (data.status || '');
+    $('reportBody').textContent = currentReport || 'Текст отчёта отсутствует';
+    $('reportPanel').classList.remove('hidden');
+    $('reportPanel').scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+  $('historyList').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-report-id]');
+    if (!button) return;
+    openReport(button.dataset.reportId).catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });
+  });
+  $('refreshHistory').onclick = () => loadHistory().catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });
+  $('downloadReport').onclick = () => {
+    if (!currentReport) return;
+    const blob = new Blob([currentReport], {type: 'text/markdown;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'preop-report-' + (currentReportId || 'report') + '.md';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  $('logout').onclick = async () => {
+    $('logout').disabled = true;
+    try { await fetch('/api/logout', {method: 'POST'}); } finally { window.location.assign('/'); }
+  };
+  formatUtcElements(document);
+  loadHistory().catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });
+})();
+</script>
+</body></html>"""

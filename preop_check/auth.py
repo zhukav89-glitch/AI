@@ -12,14 +12,27 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
 COOKIE_NAME = "preop_session"
 PBKDF2_ITERATIONS = 600_000
-DEFAULT_USERS_FILE = "/etc/preop-check/users.json"
+DEFAULT_USERS_FILE = "/var/lib/preop-check/auth/users.json"
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+_USERS_LOCK = threading.RLock()
+
+
+class UsernameTaken(ValueError):
+    """Логин уже занят другим пользователем."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def _b64encode(raw: bytes) -> str:
@@ -102,6 +115,107 @@ def authenticate(username: str, password: str,
     if not entry or not valid:
         return None
     return {"username": normalized, "display_name": entry.get("display_name") or normalized}
+
+
+def normalize_username(username: str) -> str:
+    return (username or "").strip().lower()
+
+
+def validate_username(username: str) -> str:
+    normalized = normalize_username(username)
+    if not USERNAME_RE.fullmatch(normalized):
+        raise ValueError(
+            "Логин: 3–32 символа, латинские буквы в нижнем регистре, цифры, точка, дефис или подчёркивание"
+        )
+    return normalized
+
+
+def validate_password(password: str, username: str = "") -> None:
+    if not isinstance(password, str) or len(password) < 12:
+        raise ValueError("Пароль должен содержать не менее 12 символов")
+    if len(password) > 1024:
+        raise ValueError("Пароль слишком длинный")
+    normalized = normalize_username(username)
+    if normalized and normalized in password.lower():
+        raise ValueError("Пароль не должен содержать логин")
+    classes = sum((
+        any(ch.islower() for ch in password),
+        any(ch.isupper() for ch in password),
+        any(ch.isdigit() for ch in password),
+        any(not ch.isalnum() for ch in password),
+    ))
+    if classes < 3:
+        raise ValueError(
+            "Пароль должен содержать минимум три типа символов: строчные и заглавные буквы, цифры и спецсимволы"
+        )
+
+
+def registration_enabled() -> bool:
+    return os.getenv("PREOP_REGISTRATION_ENABLED", "1").strip().lower() not in (
+        "0", "false", "no", "off", ""
+    )
+
+
+def save_users(users: Dict[str, dict], path: Optional[Path] = None) -> None:
+    """Атомарно сохраняет пользователей, сохраняя права для сервиса."""
+    target = path or users_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(".{}.{}.{}.tmp".format(
+        target.name, os.getpid(), threading.get_ident()
+    ))
+    payload = json.dumps({"users": users}, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o660)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, 0o660)
+        except OSError:
+            pass
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                import grp
+                os.chown(tmp, 0, grp.getgrnam("preop").gr_gid)
+            except (ImportError, KeyError, OSError):
+                pass
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def create_user(username: str, password: str, display_name: Optional[str] = None,
+                path: Optional[Path] = None) -> dict:
+    """Создаёт нового пользователя с ролью user. Возвращает безопасные поля."""
+    normalized = validate_username(username)
+    name = (display_name or "").strip() or normalized
+    if len(name) > 100:
+        raise ValueError("Имя для отображения не должно превышать 100 символов")
+    validate_password(password, normalized)
+    with _USERS_LOCK:
+        if normalized in load_users(path):
+            raise UsernameTaken("Этот логин уже занят")
+    encoded = hash_password(password)
+    created_at = utc_now_iso()
+    entry = {
+        "display_name": name,
+        "password_hash": encoded,
+        "created_at": created_at,
+        "role": "user",
+    }
+    with _USERS_LOCK:
+        users = load_users(path)
+        if normalized in users:
+            raise UsernameTaken("Этот логин уже занят")
+        users[normalized] = entry
+        save_users(users, path)
+    return {"username": normalized, "display_name": name,
+            "created_at": created_at, "role": "user"}
 
 
 def _secret() -> bytes:

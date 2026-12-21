@@ -6,6 +6,7 @@ import json
 from version import VERSION, install_check
 import logging
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
@@ -15,8 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
 
 import auth as authlib                           # noqa: E402
+import history as history_store                  # noqa: E402
 from orchestrator import Orchestrator            # noqa: E402
 from settings import Settings                    # noqa: E402
+from web_pages import ACCOUNT_HTML, REGISTER_HTML  # noqa: E402
 
 MAX_ANALYZE_BODY_BYTES = 64 * 1024 * 1024
 
@@ -65,10 +68,12 @@ pre{white-space:pre-wrap;font-family:inherit}
 .note{font-size:12px;color:#5a6e85;margin-top:10px}
 .userbar{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-bottom:10px;font-size:13px;color:#5a6e85}
 .userbar strong{color:#0b2b3d}
+.userbar .userlink{color:#1e4fa3;text-decoration:none;font-weight:600}
+.userbar .userlink:hover{text-decoration:underline}
 #logout{padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
 #logout:hover{background:#f1f5f9}
 </style></head><body><div class="wrap">
-<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><button type="button" id="logout">Выйти</button></div>
+<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
 <div class="sub">Проверка предоперационного обследования по приказу №41-ОД. Внутренний контур, данные не покидают сервер. Итоговое заключение выносит врач.</div>
 
@@ -177,6 +182,8 @@ input:focus{border-color:#2a5298;box-shadow:0 0 0 3px rgba(42,82,152,.15)}
 button{width:100%;margin-top:20px;padding:12px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#1e3c72,#2a5298);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
 button:disabled{opacity:.55;cursor:wait}
 .msg{min-height:20px;margin-top:14px;color:#b42318;font-size:13px;line-height:1.4}
+.alt{margin:18px 0 0;font-size:13px;color:#5a6e85}
+.alt a{color:#1e4fa3;font-weight:600}
 .note{margin:20px 0 0;font-size:12px;line-height:1.5;color:#5a6e85}
 </style></head><body>
 <main class="card">
@@ -191,6 +198,7 @@ button:disabled{opacity:.55;cursor:wait}
     <button type="submit" id="loginBtn">Войти</button>
     <div id="loginMsg" class="msg" role="alert"></div>
   </form>
+  <p class="alt">Нет учётной записи? <a href="/register">Зарегистрироваться</a></p>
   <p class="note">MVP. Сервис не заменяет консультацию врача. Не используйте общий пароль для нескольких сотрудников.</p>
 </main>
 <script>
@@ -250,6 +258,21 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
                    "application/json; charset=utf-8", extra_headers)
 
+    def _redirect(self, location: str):
+        self._send(302, b"", "text/plain; charset=utf-8", [("Location", location)])
+
+    def _account_html(self, username: str) -> str:
+        entry = authlib.get_user(username) or {}
+        display_name = str(entry.get("display_name") or username)
+        created_at = str(entry.get("created_at") or "")
+        replacements = {
+            "__DISPLAY_NAME__": html_lib.escape(display_name),
+            "__USERNAME__": html_lib.escape(username),
+            "__CREATED_AT__": html_lib.escape(created_at),
+        }
+        pattern = re.compile("|".join(re.escape(key) for key in replacements))
+        return pattern.sub(lambda match: replacements[match.group(0)], ACCOUNT_HTML)
+
     def _current_user(self):
         cookie = SimpleCookie()
         try:
@@ -284,14 +307,72 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def do_GET(self):
-        path = urlsplit(self.path).path
-        if path in ("/", "/index.html"):
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        if path in ("/", "/index.html", "/login"):
             username = self._current_user()
             if username:
+                if path == "/login":
+                    self._redirect("/")
+                    return
                 page = HTML.replace("__PREOP_USER__", html_lib.escape(username))
             else:
                 page = LOGIN_HTML
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/register":
+            if self._current_user():
+                self._redirect("/account")
+                return
+            if not authlib.registration_enabled():
+                page = (
+                    '<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
+                    '<title>Регистрация отключена — ПреОпКонтроль</title></head><body '
+                    'style="font-family:Arial,sans-serif;padding:40px;color:#0b2b3d">'
+                    '<h1>Регистрация новых пользователей отключена</h1>'
+                    '<p>Обратитесь к администратору сервиса.</p><p><a href="/">Вернуться ко входу</a></p>'
+                    '</body></html>'
+                )
+                self._send(403, page.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            self._send(200, REGISTER_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/account":
+            username = self._current_user()
+            if not username:
+                self._redirect("/")
+                return
+            self._send(200, self._account_html(username).encode("utf-8"),
+                       "text/html; charset=utf-8")
+        elif path == "/api/history":
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            try:
+                items = history_store.list_requests(username)
+            except Exception:
+                logging.exception("history list error")
+                self._json(500, {"success": False, "error": "Не удалось загрузить историю"})
+                return
+            self._json(200, {"success": True, "items": items})
+        elif path.startswith("/api/history/"):
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            raw_id = path[len("/api/history/"):]
+            if not raw_id.isdigit():
+                self._json(404, {"success": False, "error": "Отчёт не найден"})
+                return
+            try:
+                item = history_store.get_request(username, int(raw_id))
+            except Exception:
+                logging.exception("history read error")
+                self._json(500, {"success": False, "error": "Не удалось загрузить отчёт"})
+                return
+            if item is None:
+                self._json(404, {"success": False, "error": "Отчёт не найден"})
+                return
+            self._json(200, {"success": True, **item})
         elif path == "/api/health":
             import shutil
             tcmd = settings.tesseract_cmd or shutil.which("tesseract")
@@ -336,9 +417,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"success": False, "error": "not found"})
 
     def do_POST(self):
-        path = urlsplit(self.path).path
+        path = urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/api/login":
             self._handle_login()
+            return
+        if path == "/api/register":
+            self._handle_register()
             return
         if path == "/api/logout":
             self._json(200, {"success": True},
@@ -347,7 +431,8 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/api/analyze":
             self._json(404, {"success": False, "error": "not found"})
             return
-        if not self._current_user():
+        username = self._current_user()
+        if not username:
             self._json(401, {"success": False, "error": "Требуется авторизация"})
             return
         try:
@@ -364,6 +449,17 @@ class Handler(BaseHTTPRequestHandler):
                 surgery_date_str=payload.get("surgery_date") or "",
                 comorbidity_keys=payload.get("comorbidities") or [],
             )
+            try:
+                history_store.add_request(username, {
+                    "direction": payload.get("direction") or "",
+                    "operation": payload.get("operation") or "",
+                    "anesthesia": payload.get("anesthesia") or "",
+                    "surgery_date": payload.get("surgery_date") or "",
+                    "comorbidities": payload.get("comorbidities") or [],
+                    "files": payload.get("files") or [],
+                }, result)
+            except Exception:
+                logging.exception("history save error")
             self._json(200, result)
         except Exception as e:
             logging.exception("analyze error")
@@ -406,6 +502,50 @@ class Handler(BaseHTTPRequestHandler):
             200,
             {"success": True, "username": user["username"],
              "display_name": user.get("display_name") or user["username"]},
+            [("Set-Cookie", authlib.session_cookie(token))],
+        )
+
+    def _handle_register(self):
+        if not authlib.registration_enabled():
+            self._json(403, {"success": False,
+                             "error": "Регистрация новых пользователей отключена администратором"})
+            return
+        payload = self._read_json(8192)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"success": False, "error": "Некорректный запрос"})
+            return
+        username = payload.get("username")
+        password = payload.get("password")
+        display_name = payload.get("display_name", "")
+        if (not isinstance(username, str) or not isinstance(password, str)
+                or not isinstance(display_name, str)):
+            self._json(400, {"success": False, "error": "Некорректный запрос"})
+            return
+        try:
+            user = authlib.create_user(username, password, display_name)
+        except authlib.UsernameTaken as exc:
+            self._json(409, {"success": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._json(400, {"success": False, "error": str(exc)})
+            return
+        except Exception:
+            logging.exception("registration error")
+            self._json(500, {"success": False, "error": "Не удалось создать учётную запись"})
+            return
+        try:
+            token = authlib.create_session(user["username"])
+        except Exception:
+            logging.exception("session creation after registration error")
+            self._json(503, {"success": False, "error": "Учётная запись создана, но вход не выполнен. Войдите вручную."})
+            return
+        logging.info("registered new user %r", user["username"])
+        self._json(
+            201,
+            {"success": True, "username": user["username"],
+             "display_name": user["display_name"]},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 

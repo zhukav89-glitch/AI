@@ -13,15 +13,21 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import json
 import os
-import re
 import sys
 from pathlib import Path
 
-from auth import DEFAULT_USERS_FILE, hash_password
-
-USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+from auth import (
+    DEFAULT_USERS_FILE,
+    hash_password,
+    load_users,
+    normalize_username,
+    save_users,
+    utc_now_iso,
+    validate_password,
+    validate_username,
+)
+import history
 
 
 def _users_path(args: argparse.Namespace) -> Path:
@@ -29,27 +35,9 @@ def _users_path(args: argparse.Namespace) -> Path:
 
 
 def _load(path: Path) -> dict:
-    if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data.get("users"), dict):
-            data["users"] = {}
-        return data
-    return {"users": {}}
-
-
-def _save(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o640)
-    try:
-        import grp  # только Unix; на Windows модуля нет
-        gid = grp.getgrnam("preop").gr_gid
-        if os.geteuid() == 0:
-            os.chown(tmp, 0, gid)
-    except (ImportError, KeyError, AttributeError):
-        pass
-    os.replace(tmp, path)
+    if not path.exists():
+        return {}
+    return load_users(path)
 
 
 def _read_password(args: argparse.Namespace) -> str:
@@ -61,57 +49,70 @@ def _read_password(args: argparse.Namespace) -> str:
         if first != second:
             raise SystemExit("Пароли не совпадают")
         password = first
-    if len(password) < 12:
-        raise SystemExit("Пароль должен содержать не менее 12 символов")
-    if len(password) > 1024:
-        raise SystemExit("Пароль слишком длинный")
     return password
 
 
 def cmd_set_password(args: argparse.Namespace) -> None:
-    username = args.username.strip().lower()
-    if not USERNAME_RE.match(username):
-        raise SystemExit("Логин: 3–32 символа, только латиница в нижнем регистре, цифры, . _ -")
+    try:
+        username = validate_username(args.username)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     path = _users_path(args)
-    data = _load(path)
+    users = _load(path)
     password = _read_password(args)
-    previous = data["users"].get(username, {})
+    try:
+        validate_password(password, username)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    previous = users.get(username, {})
     display_name = args.name if args.name is not None else previous.get("display_name", username)
-    data["users"][username] = {
+    if not display_name.strip():
+        display_name = username
+    entry = dict(previous)
+    entry.update({
         "display_name": display_name,
         "password_hash": hash_password(password),
-    }
-    _save(path, data)
+    })
+    entry.setdefault("created_at", utc_now_iso())
+    entry.setdefault("role", "user")
+    users[username] = entry
+    save_users(users, path)
     print("Пароль установлен для пользователя {} ({}).".format(username, display_name))
 
 
 def cmd_delete_user(args: argparse.Namespace) -> None:
-    username = args.username.strip().lower()
+    username = normalize_username(args.username)
     path = _users_path(args)
-    data = _load(path)
-    if username not in data["users"]:
+    users = _load(path)
+    if username not in users:
         raise SystemExit("Пользователь не найден: " + username)
-    if len(data["users"]) == 1:
+    if len(users) == 1:
         raise SystemExit("Нельзя удалить последнего пользователя")
-    del data["users"][username]
-    _save(path, data)
+    del users[username]
+    save_users(users, path)
+    try:
+        removed = history.delete_user_history(username)
+        if removed:
+            print("Удалено записей истории: {}".format(removed))
+    except Exception as exc:
+        print("Предупреждение: не удалось очистить историю пользователя: {}".format(exc), file=sys.stderr)
     print("Пользователь удалён: " + username)
 
 
 def cmd_list_users(args: argparse.Namespace) -> None:
-    data = _load(_users_path(args))
-    if not data["users"]:
+    users = _load(_users_path(args))
+    if not users:
         print("Пользователи не настроены")
         return
-    for username in sorted(data["users"]):
-        item = data["users"][username]
+    for username in sorted(users):
+        item = users[username]
         print("{}\t{}".format(username, item.get("display_name", "")))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Пользователи PreOpControl")
     parser.add_argument("--file", default=os.getenv("PREOP_USERS_FILE", DEFAULT_USERS_FILE),
-                        help="путь к users.json (по умолчанию /etc/preop-check/users.json)")
+                        help="путь к users.json (по умолчанию /var/lib/preop-check/auth/users.json)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_set = sub.add_parser("set-password", help="создать пользователя или сменить пароль")

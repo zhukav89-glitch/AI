@@ -30,7 +30,7 @@ class AuthTests(unittest.TestCase):
         }), encoding="utf-8")
         self.env_backup = {key: os.environ.get(key) for key in (
             "PREOP_SECRET_KEY", "PREOP_USERS_FILE", "PREOP_SESSION_TTL",
-            "PREOP_COOKIE_SECURE",
+            "PREOP_COOKIE_SECURE", "PREOP_REGISTRATION_ENABLED",
         )}
         os.environ["PREOP_SECRET_KEY"] = "test-secret-" + "x" * 48
         os.environ["PREOP_USERS_FILE"] = str(self.users_path)
@@ -93,10 +93,36 @@ class AuthTests(unittest.TestCase):
         self.assertIn("preop_session=", expired)
         self.assertIn("Max-Age=0", expired)
 
+    def test_registration_and_duplicate(self):
+        created = auth.create_user(
+            "New.User", "Long-Strong-Pass-2026!", "Новый пользователь", self.users_path
+        )
+        self.assertEqual(created["username"], "new.user")
+        self.assertEqual(created["role"], "user")
+        self.assertTrue(created["created_at"])
+        self.assertIsNotNone(auth.authenticate("new.user", "Long-Strong-Pass-2026!", self.users_path))
+        with self.assertRaises(auth.UsernameTaken):
+            auth.create_user("new.user", "Another-Strong-Pass-2026!", "Дубль", self.users_path)
+        with self.assertRaises(ValueError):
+            auth.create_user("x", "Another-Strong-Pass-2026!", "Короткий логин", self.users_path)
+        with self.assertRaises(ValueError):
+            auth.create_user("bad login", "Another-Strong-Pass-2026!", "Пробел", self.users_path)
+        with self.assertRaises(ValueError):
+            auth.create_user("newuser2", "short", "Слабый пароль", self.users_path)
+        with self.assertRaises(ValueError):
+            auth.create_user("newuser2", "newuser2-Password-1", "Пароль с логином", self.users_path)
+
+    def test_registration_switch(self):
+        self.assertTrue(auth.registration_enabled())
+        os.environ["PREOP_REGISTRATION_ENABLED"] = "0"
+        self.assertFalse(auth.registration_enabled())
+        os.environ["PREOP_REGISTRATION_ENABLED"] = "1"
+        self.assertTrue(auth.registration_enabled())
+
     def test_manage_users_cli(self):
         path = pathlib.Path(self.tmp.name) / "cli-users.json"
         script = ROOT / "preop_check" / "manage_users.py"
-        password = "Doctor-Strong-Password-2026!"
+        password = "Clinic-Strong-Password-2026!"
         result = subprocess.run(
             [sys.executable, str(script), "--file", str(path),
              "set-password", "doctor", "--name", "Тестовый Врач", "--password-stdin"],
