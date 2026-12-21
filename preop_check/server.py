@@ -185,7 +185,7 @@ button:disabled{opacity:.55;cursor:wait}
   <p class="lead">Доступ к проверке предоперационного обследования открыт только авторизованным сотрудникам.</p>
   <form id="loginForm" novalidate>
     <label for="username">Логин</label>
-    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
     <label for="password">Пароль</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required>
     <button type="submit" id="loginBtn">Войти</button>
