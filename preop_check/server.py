@@ -140,7 +140,10 @@ function mdTable(md){
 
 $('run').onclick=async()=>{
   if(!files.length){alert('Прикрепите документы');return}
-  $('run').disabled=true;$('status').textContent='Обработка: извлечение текста, проверка распознавания, анализ по приказу…';
+  const startedAt=Date.now();
+  const progressText=()=>{const total=Math.floor((Date.now()-startedAt)/1000),m=Math.floor(total/60),s=String(total%60).padStart(2,'0');return 'Идёт обработка документов… прошло '+m+' мин '+s+' сек. Сканы могут обрабатываться несколько минут — не закрывайте вкладку.'};
+  $('run').disabled=true;$('status').textContent=progressText();
+  const timer=setInterval(()=>{$('status').textContent=progressText()},1000);
   try{
     const payload={action:'analyze',direction:$('direction').value,operation:$('operation').value,
       anesthesia:$('anesthesia').value,surgery_date:$('surgeryDate').value,
@@ -148,8 +151,11 @@ $('run').onclick=async()=>{
     for(const f of files){const b64=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)});
       payload.files.push({name:f.name,type:f.type||'application/octet-stream',size:f.size,content:b64});}
     const r=await fetch(window.location.origin+'/api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    const j=await r.json();
-    if(!r.ok||!j.success)throw new Error(j.error||'Ошибка сервера');
+    const raw=await r.text();let j={};try{j=JSON.parse(raw)}catch(ignored){}
+    if(!r.ok||!j.success){
+      if(r.status===504)throw new Error('Сервер не дождался окончания обработки. Загляните в личный кабинет позже или повторите запрос.');
+      throw new Error(j.error||('Ошибка сервера (HTTP '+r.status+')'));
+    }
     $('resultPanel').classList.remove('hidden');
     const summary=j.report_markdown||'';
     const tblStart=summary.indexOf('| №'),tblEnd=summary.indexOf('## В.');
@@ -160,7 +166,7 @@ $('run').onclick=async()=>{
     ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
     $('status').textContent='Готово. Документов: '+(j.docs||[]).length;
   }catch(e){$('status').textContent='Ошибка: '+e.message}
-  $('run').disabled=false;
+  finally{clearInterval(timer);$('run').disabled=false;}
 };
 $('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST'}); } finally { window.location.reload(); } };
 </script></html>"""
