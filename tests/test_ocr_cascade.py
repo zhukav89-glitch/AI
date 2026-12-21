@@ -1,0 +1,125 @@
+import pathlib
+import sys
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "preop_check"))
+
+import text_extractor  # noqa: E402
+from orchestrator import Orchestrator  # noqa: E402
+from settings import Settings  # noqa: E402
+from text_extractor import ExtractedDoc, PageText, TextExtractor  # noqa: E402
+
+GOOD = ("Общий анализ крови\nГемоглобин 135 г/л\nЛейкоциты 6,0 x 10^9/л\n"
+        "Тромбоциты 250 x 10^9/л\nСОЭ 5 мм/ч")
+GOOD_OCR = GOOD + "\nПримечание: контрольный образец"
+MISSING_VALUE = ("Общий анализ крови\nГемоглобин г/л\nЛейкоциты 6,0 x 10^9/л\n"
+                 "Тромбоциты 250 x 10^9/л\nСОЭ 5 мм/ч")
+
+
+class OcrCascadeTests(unittest.TestCase):
+    def test_secondary_readings_keep_tesseract_and_add_both_engines(self):
+        ex = TextExtractor(Settings())
+        old = PageText(page=1, text="h/WW G EOD 123", source="ocr", confidence=12.0)
+        doc = ExtractedDoc("scan.pdf", [old])
+        changed = ex._apply_secondary_page(doc, 0, GOOD, GOOD_OCR)
+        self.assertTrue(changed)
+        page = doc.pages[0]
+        self.assertEqual(page.source, "ocr")
+        self.assertIsNone(page.confidence)
+        self.assertIn("Общий анализ крови", page.text)
+        self.assertTrue(page.alt_text and "Общий анализ крови" in page.alt_text)
+        self.assertTrue(page.alt2_text and "h/WW" in page.alt2_text)
+        self.assertEqual(doc.rechecked_pages, [1])
+        self.assertEqual(doc.secondary_changed_pages, [1])
+
+    def test_secondary_readings_do_not_replace_normal_primary_text(self):
+        ex = TextExtractor(Settings())
+        old = PageText(page=1, text="Общий анализ крови " * 8, source="ocr", confidence=44.0)
+        doc = ExtractedDoc("scan.pdf", [old])
+        self.assertTrue(ex._apply_secondary_page(doc, 0, GOOD, GOOD_OCR))
+        page = doc.pages[0]
+        self.assertEqual(page.text, old.text)
+        self.assertEqual(page.confidence, 44.0)
+        self.assertEqual({page.alt_text, page.alt2_text}, {GOOD, GOOD_OCR})
+
+    def test_garbage_secondary_reading_is_ignored(self):
+        ex = TextExtractor(Settings())
+        old = PageText(page=1, text="h/WW G EOD 123", source="ocr", confidence=12.0)
+        doc = ExtractedDoc("scan.pdf", [old])
+        self.assertFalse(ex._apply_secondary_page(doc, 0, "EOD 123", "G 456"))
+        self.assertEqual(doc.pages[0].text, old.text)
+        self.assertEqual(doc.secondary_changed_pages, [])
+
+    def test_tesseract_finishes_before_secondary_recheck(self):
+        if not text_extractor.pymupdf:
+            self.skipTest("PyMuPDF недоступен")
+        pdf_bytes = text_extractor.pymupdf.open()
+        pdf_bytes.new_page()
+        data = pdf_bytes.tobytes()
+        pdf_bytes.close()
+        ex = TextExtractor(Settings())
+        order = []
+        poor = PageText(page=1, text="h/WW G EOD 123", source="ocr", confidence=10.0)
+
+        def fake_tesseract(page_num, img_bytes):
+            order.append("tesseract")
+            return poor
+
+        def fake_secondary(doc, pdf, indices):
+            order.append(("secondary", list(indices)))
+            return 0
+
+        with mock.patch.object(TextExtractor, "_image_to_page", side_effect=fake_tesseract), \
+                mock.patch.object(TextExtractor, "_recheck_pdf_pages", side_effect=fake_secondary):
+            ex._from_pdf("scan.pdf", data)
+        self.assertEqual(order[0], "tesseract")
+        self.assertEqual(order[1], ("secondary", [0]))
+
+    def test_recheck_is_not_repeated(self):
+        ex = TextExtractor(Settings())
+        doc = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
+        doc.rechecked_pages.append(1)
+        with mock.patch.object(TextExtractor, "_recheck_pdf_pages") as recheck:
+            self.assertFalse(ex.recheck_pages(doc, b"%PDF-1.4 test", [1]))
+            recheck.assert_not_called()
+
+    def test_orchestrator_retries_only_missing_values(self):
+        settings = Settings(storage_dir="unused")
+        ed = ExtractedDoc("scan.pdf", [PageText(1, MISSING_VALUE, "ocr", 90.0)])
+        saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
+        orch = Orchestrator(settings)
+        with mock.patch.object(orch, "_save_files", return_value=saved), \
+                mock.patch.object(orch.extractor, "extract", return_value=ed):
+            def repair(extracted_doc, data, pages):
+                self.assertEqual(pages, [1])
+                extracted_doc.pages[0].alt_text = GOOD
+                extracted_doc.rechecked_pages.append(1)
+                extracted_doc.secondary_changed_pages.append(1)
+                return True
+
+            with mock.patch.object(orch.extractor, "recheck_pages", side_effect=repair) as retry:
+                result = orch.process(saved, surgery_date_str="2026-12-22")
+                retry.assert_called_once()
+        self.assertTrue(result["success"])
+        self.assertIn("135", result["report_markdown"])
+        self.assertTrue(any(log["stage"] == "ПЕРЕПРОВЕРЕНО OCR"
+                            and "Tesseract не распознал" in log["detail"]
+                            for log in result["audit_log"]))
+
+    def test_orchestrator_does_not_retry_complete_tesseract_text(self):
+        settings = Settings(storage_dir="unused")
+        ed = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
+        saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
+        orch = Orchestrator(settings)
+        with mock.patch.object(orch, "_save_files", return_value=saved), \
+                mock.patch.object(orch.extractor, "extract", return_value=ed), \
+                mock.patch.object(orch.extractor, "recheck_pages", return_value=False) as retry:
+            result = orch.process(saved, surgery_date_str="2026-12-22")
+            retry.assert_not_called()
+        self.assertIn("135", result["report_markdown"])
+
+
+if __name__ == "__main__":
+    unittest.main()

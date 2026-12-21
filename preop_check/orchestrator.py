@@ -19,7 +19,7 @@ from typing import Dict, List, Optional
 
 from analyzer import analyze_case
 from deid import Deidentifier
-from parser import DocumentParser, build_patient_card, calc_age
+from parser import DocumentParser, LAB_TYPES, build_patient_card, calc_age
 from report import ReportBuilder
 from rules import applicable_rules, COMORBIDITIES
 from text_extractor import TextExtractor
@@ -58,12 +58,54 @@ class Orchestrator:
                   f"OCR-сбоев: {sum(1 for d in extracted.values() if d.ocr_error)}")
 
         # 3. Парсинг документов
-        docs = []
-        for name, ed in extracted.items():
-            parts = self.parser.parse_many(name, ed)
+        def parse_all():
+            all_docs = []
+            grouped = {}
+            for file_name, extracted_doc in extracted.items():
+                parts = self.parser.parse_many(file_name, extracted_doc)
+                for part in parts:
+                    part.ocr_error = extracted_doc.ocr_error or extracted_doc.error
+                grouped[file_name] = parts
+                all_docs.extend(parts)
+            return all_docs, grouped
+
+        docs, docs_by_file = parse_all()
+        auto_pages = sum(len(ed.rechecked_pages) for ed in extracted.values())
+        if auto_pages:
+            self._log("ПЕРЕПРОВЕРЕНО OCR",
+                      f"После Tesseract: RapidOCR и OCRmyPDF проверили слабых страниц: {auto_pages}")
+
+        # 3а. Второй эшелон для конкретных данных, которые Tesseract не извлёк.
+        # Страница могла быть уверенно прочитана в целом, но отдельный показатель
+        # остался без значения или лабораторный бланк не классифицирован.
+        raw_by_name = {item["name"]: item["data"] for item in saved}
+        pages_to_recheck = {}
+        for file_name, parts in docs_by_file.items():
+            pages = set()
             for d in parts:
-                d.ocr_error = ed.ocr_error or ed.error
-            docs.extend(parts)
+                if d.source != "ocr":
+                    continue
+                is_lab = bool(set(d.all_types) & (LAB_TYPES | {"oam"}))
+                has_missing_value = any(f.value is None and f.qualitative is None
+                                        for f in d.findings)
+                needs_recheck = ((d.doc_type is None and not d.findings)
+                                 or (is_lab and (not d.findings or has_missing_value)))
+                if needs_recheck:
+                    pages.update(d.source_pages)
+            if pages:
+                pages_to_recheck[file_name] = sorted(pages)
+        changed_pages = []
+        for file_name, pages in pages_to_recheck.items():
+            ed = extracted.get(file_name)
+            data = raw_by_name.get(file_name)
+            if ed is not None and data is not None and self.extractor.recheck_pages(ed, data, pages):
+                changed_pages.append(file_name)
+        if changed_pages:
+            docs, docs_by_file = parse_all()
+            retried = sum(len(extracted[name].rechecked_pages) for name in changed_pages)
+            self._log("ПЕРЕПРОВЕРЕНО OCR",
+                      f"Tesseract не распознал часть данных; RapidOCR и OCRmyPDF "
+                      f"перепроверили страниц: {retried}, файлов: {len(changed_pages)}")
 
         # 4. Карточка пациента и защита дат (до валидации — она зависит от дат)
         card = build_patient_card(docs)
