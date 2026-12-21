@@ -8,6 +8,7 @@ DOMAIN="${PREOP_DOMAIN:-89-108-113-189.sslip.io}"
 APP_USER="preop"
 APP_GROUP="preop"
 DATA_DIR="/var/lib/preop-check"
+AUTH_DIR="/etc/preop-check"
 SERVICE="preop-check"
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -16,6 +17,10 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 if [[ ! -d "$APP_DIR/.git" ]]; then
   echo "Repository not found in $APP_DIR" >&2
+  exit 1
+fi
+if [[ ! -s "$AUTH_DIR/auth.env" || ! -s "$AUTH_DIR/users.json" ]]; then
+  echo "Authentication is not configured: expected $AUTH_DIR/auth.env and $AUTH_DIR/users.json" >&2
   exit 1
 fi
 
@@ -39,6 +44,11 @@ fi
 
 install -d -m 0755 -o root -g root "$DATA_DIR"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage"
+chown root:"$APP_GROUP" "$AUTH_DIR" "$AUTH_DIR/users.json"
+chmod 0750 "$AUTH_DIR"
+chmod 0640 "$AUTH_DIR/users.json"
+chown root:root "$AUTH_DIR/auth.env"
+chmod 0600 "$AUTH_DIR/auth.env"
 install -m 0644 -o root -g root deploy/preop-check.service "/etc/systemd/system/$SERVICE.service"
 
 # Once a certificate exists, install the HTTPS reverse proxy configuration.
