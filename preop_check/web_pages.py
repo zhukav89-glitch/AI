@@ -126,6 +126,12 @@ h2{font-size:17px;margin:0}
 .history-fields{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:#364c63;margin-bottom:6px}
 .files{font-size:12px;color:#5a6e85;word-break:break-word;margin-bottom:10px}
 .hidden{display:none}
+.password-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.password-grid label{margin-top:0}
+.change-btn{margin-top:14px;padding:10px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#1e3c72,#2a5298);color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+.change-btn:disabled{opacity:.55;cursor:wait}
+.password-msg{min-height:20px;margin-top:12px;font-size:13px;line-height:1.4;color:#b42318}
+.password-msg.ok{color:#166534}
 #reportBody{white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.55;max-height:640px;overflow:auto;margin:12px 0 0}
 .report-meta{font-size:13px;color:#5a6e85;margin-top:6px}
 </style></head><body>
@@ -141,6 +147,20 @@ h2{font-size:17px;margin:0}
     <div><span>Логин</span><strong>@__USERNAME__</strong></div>
     <div><span>Имя</span><strong>__DISPLAY_NAME__</strong></div>
     <div><span>Дата регистрации</span><strong><time data-utc="__CREATED_AT__">__CREATED_AT__</time></strong></div>
+  </section>
+  <section class="panel">
+    <div class="section-head"><h2>Смена пароля</h2></div>
+    <p class="sub" style="margin-bottom:14px">После смены пароля текущая сессия сохранится, а остальные сессии этого пользователя завершатся.</p>
+    <form id="passwordForm" novalidate>
+      <div class="password-grid">
+        <div><label for="current_password">Текущий пароль</label><input id="current_password" name="current_password" type="password" autocomplete="current-password" required></div>
+        <div><label for="new_password">Новый пароль</label><input id="new_password" name="new_password" type="password" autocomplete="new-password" required></div>
+        <div><label for="new_password2">Повторите новый пароль</label><input id="new_password2" name="new_password2" type="password" autocomplete="new-password" required></div>
+      </div>
+      <p class="hint">Не менее 12 символов, минимум три типа символов (буквы разного регистра, цифры, спецсимволы). Пароль не должен содержать логин и совпадать с текущим.</p>
+      <button type="submit" class="change-btn" id="changePasswordBtn">Сменить пароль</button>
+      <div id="passwordMsg" class="password-msg" role="status"></div>
+    </form>
   </section>
   <section class="panel">
     <div class="section-head"><h2>История запросов</h2><button type="button" class="secondary" id="refreshHistory">Обновить</button></div>
@@ -231,6 +251,45 @@ h2{font-size:17px;margin:0}
     openReport(button.dataset.reportId).catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });
   });
   $('refreshHistory').onclick = () => loadHistory().catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });
+  const passwordForm = document.getElementById('passwordForm');
+  const passwordMsg = document.getElementById('passwordMsg');
+  const changePasswordBtn = document.getElementById('changePasswordBtn');
+  passwordForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    passwordMsg.classList.remove('ok');
+    passwordMsg.textContent = '';
+    const currentPassword = document.getElementById('current_password').value;
+    const newPassword = document.getElementById('new_password').value;
+    const repeatPassword = document.getElementById('new_password2').value;
+    if (!currentPassword || !newPassword || !repeatPassword) {
+      passwordMsg.textContent = 'Заполните все поля пароля';
+      return;
+    }
+    if (newPassword !== repeatPassword) {
+      passwordMsg.textContent = 'Новые пароли не совпадают';
+      document.getElementById('new_password2').value = '';
+      return;
+    }
+    changePasswordBtn.disabled = true;
+    try {
+      const response = await fetch('/api/account/password', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({current_password: currentPassword, new_password: newPassword})
+      });
+      if (response.status === 401) { window.location.assign('/'); return; }
+      let data = {};
+      try { data = await response.json(); } catch (ignored) {}
+      if (!response.ok || !data.success) throw new Error(data.error || 'Не удалось сменить пароль');
+      passwordMsg.textContent = data.message || 'Пароль изменён. Остальные сессии завершены.';
+      passwordMsg.classList.add('ok');
+      passwordForm.reset();
+    } catch (error) {
+      passwordMsg.textContent = error.message || 'Не удалось сменить пароль';
+    } finally {
+      changePasswordBtn.disabled = false;
+    }
+  });
   $('downloadReport').onclick = () => {
     if (!currentReport) return;
     const blob = new Blob([currentReport], {type: 'text/markdown;charset=utf-8'});

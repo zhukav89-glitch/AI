@@ -430,6 +430,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/register":
             self._handle_register()
             return
+        if path == "/api/account/password":
+            self._handle_change_password()
+            return
         if path == "/api/logout":
             self._json(200, {"success": True},
                        [("Set-Cookie", authlib.session_cookie("", max_age=0))])
@@ -552,6 +555,53 @@ class Handler(BaseHTTPRequestHandler):
             201,
             {"success": True, "username": user["username"],
              "display_name": user["display_name"]},
+            [("Set-Cookie", authlib.session_cookie(token))],
+        )
+
+    def _handle_change_password(self):
+        username = self._current_user()
+        if not username:
+            self._json(401, {"success": False, "error": "Требуется авторизация"})
+            return
+        payload = self._read_json(8192)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"success": False, "error": "Некорректный запрос"})
+            return
+        current_password = payload.get("current_password")
+        new_password = payload.get("new_password")
+        if (not isinstance(current_password, str) or not isinstance(new_password, str)
+                or not current_password or not new_password):
+            self._json(400, {"success": False, "error": "Введите текущий и новый пароль"})
+            return
+        try:
+            authlib.change_password(username, current_password, new_password)
+        except authlib.InvalidPassword as exc:
+            logging.warning("failed password change for %r", username)
+            self._json(400, {"success": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._json(400, {"success": False, "error": str(exc)})
+            return
+        except Exception:
+            logging.exception("password change error")
+            self._json(500, {"success": False, "error": "Не удалось изменить пароль"})
+            return
+        try:
+            token = authlib.create_session(username)
+        except Exception:
+            logging.exception("session refresh after password change error")
+            self._json(200, {
+                "success": True,
+                "message": "Пароль изменён. Войдите заново.",
+            })
+            return
+        logging.info("password changed for %r", username)
+        self._json(
+            200,
+            {"success": True,
+             "message": "Пароль изменён. Текущая сессия сохранена, остальные сессии завершены."},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 
