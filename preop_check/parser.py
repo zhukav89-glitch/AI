@@ -212,6 +212,10 @@ def _canon_qual(q: str) -> str:
 
 _DATE_RX = re.compile(r"\b(\d{2})[./](\d{2})[./](\d{4})\b")
 _NUM = re.compile(r"^-?\d{1,6}([.,]\d{1,3})?$")
+# В лабораторных таблицах OCR/текстовый слой часто печатают границу нормы
+# через двоеточие: «4:10», «0,85:1,25», «61,6:114,4». Время «14:29:26»
+# и даты не считаем диапазоном.
+_COLON_REF = re.compile(r"(?<![\d:])(\d+(?:[.,]\d+)?)\s*:\s*(\d+(?:[.,]\d+)?)(?![\d:])")
 
 
 def _parse_date(s: str) -> Optional[date]:
@@ -974,6 +978,7 @@ class DocumentParser:
                                  remainder, re.I)
                 f.unit = unit.group(0) if unit else None
                 ref = re.search(r"\d+(?:[.,]\d+)?\s*[-–]\s*\d+(?:[.,]\d+)?", remainder) or \
+                    _COLON_REF.search(remainder) or \
                     re.search(r"[<≤]\s*\d+(?:[.,]\d+)?", remainder)
                 if ref:
                     f.ref_raw = ref.group(0)
@@ -994,7 +999,8 @@ class DocumentParser:
                re.match(r"^[a-zA-Zа-яА-ЯёЁ/№^%\d\s.х*-]+$", wl) and not _NUM.match(wl):
                 unit_line = wl
                 continue
-            if re.search(r"\d\s*[-–]\s*\d|<\s*\d|>\s*\d|Взрослые|нормальные|пограничн", wl):
+            if (re.search(r"\d\s*[-–]\s*\d|<\s*\d|>\s*\d|Взрослые|нормальные|пограничн", wl)
+                    or _COLON_REF.search(wl)):
                 ref_line = wl
                 break
             qm = QUALITATIVE_RX.fullmatch(wl.lower().strip())
@@ -1022,6 +1028,12 @@ class DocumentParser:
     def _parse_ref(s: str):
         """'3,9 - 6,0' -> (3.9, 6.0); '< 35' -> (None, 35); 'Взрослые: 66-83...' -> (66, 83)."""
         m = re.search(r"(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)", s)
+        if m:
+            return float(m.group(1).replace(",", ".")), float(m.group(2).replace(",", "."))
+        # В строке с датой время «14:29» (без секунд) не является референсом.
+        without_datetime = re.sub(
+            r"\b\d{2}[./]\d{2}[./]\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\b", " ", s)
+        m = _COLON_REF.search(without_datetime)
         if m:
             return float(m.group(1).replace(",", ".")), float(m.group(2).replace(",", "."))
         m = re.search(r"<\s*(\d+(?:[.,]\d+)?)", s)

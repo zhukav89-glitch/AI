@@ -189,9 +189,16 @@ class ReportBuilder:
                     reason = ("текст ВООБЩЕ не извлечен — скорее всего OCR не запущен "
                               "(проверьте .env с TESSERACT_CMD и перезапуск сервера)")
                 elif u["source"] == "ocr":
-                    reason = (f"распознано OCR, но уверенность низкая "
-                              f"({(u['ocr_conf'] or 0):.0f}%) или бланк не подходит под шаблоны — "
-                              f"улучшите качество фото")
+                    confidence = u.get("ocr_conf")
+                    if confidence is not None and confidence < 60:
+                        reason = (f"распознано OCR с низкой уверенностью "
+                                  f"({confidence:.0f}%) — улучшите качество фото или сверьте оригинал")
+                    else:
+                        conf_text = (f" (уверенность OCR {confidence:.0f}%)"
+                                     if confidence is not None else "")
+                        reason = ("текст OCR получен" + conf_text +
+                                  ", но бланк не классифицирован — не подходит шаблон или это "
+                                  "продолжение/заключение; сверьте оригинал")
                 else:
                     reason = "текст извлечен, но бланк не подходит под шаблоны — пришлите файл, добавлю шаблон"
                 L.append(f"- {u['name']} — {reason}")

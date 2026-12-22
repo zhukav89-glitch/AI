@@ -12,6 +12,7 @@ from typing import Iterable, List, Optional
 def _clean(value) -> str:
     text = str(value or "").replace("\xa0", " ")
     text = re.sub(r"\s+", " ", text).strip(" ;:-,.\t")
+    text = re.sub(r"\s+([.,;:])", r"\1", text)
     return text.replace("|", "/")
 
 
@@ -127,7 +128,12 @@ def group_summary(text: str) -> str:
             text, re.I,
         )
     if antibodies:
-        parts.append("Аллоиммунные антитела: " + _clean(antibodies.group(1)))
+        antibody_value = _clean(antibodies.group(1))
+        if re.search(r"не\s+обнаруж", antibody_value, re.I):
+            antibody_value = ("не обнаружены"
+                              if re.search(r"не\s+обнаружены", antibody_value, re.I)
+                              else "не обнаружено")
+        parts.append("Аллоиммунные антитела: " + antibody_value)
     return "; ".join(parts)
 
 
@@ -199,11 +205,11 @@ def _conclusion_lines(lines: List[str]) -> str:
         if rest.lower().startswith("не является"):
             continue
         block = [rest] if rest else []
-        for following in lines[index + 1:index + 12]:
+        for following in lines[index + 1:index + 80]:
             if _SECTION_STOP.match(following) or head.match(following):
                 break
             block.append(following)
-            if sum(len(part) for part in block) > 900:
+            if sum(len(part) for part in block) > 2500:
                 break
         result = _clean(" ".join(block))
         if result:
@@ -280,7 +286,7 @@ def generic_summary(text: str) -> str:
     lines = _lines(text)
     conclusion = _conclusion_lines(lines)
     if conclusion:
-        return "Заключение: " + _shorten(conclusion, 1600)
+        return "Заключение: " + _shorten(conclusion, 2500)
     for index, line in enumerate(lines):
         match = re.match(
             r"^(?:Результат\s+(?:цитологического\s+)?исследования|Цитограмма)\s*[:\-–—]?\s*(.*)$",
