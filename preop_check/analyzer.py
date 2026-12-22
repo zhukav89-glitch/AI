@@ -156,10 +156,32 @@ def analyze_case(docs: List[Document], rules: List[Rule],
         seen_lines.add(k)
         return True
 
+    # Показатель, который уже достоверно прочитан из текстового слоя, не
+    # дублируем в предупреждениях по OCR-копиям того же бланка: иначе
+    # «Не распознано / сверить» по мусорному OCR засоряет сводку, хотя
+    # итоговое значение уже есть. Если текстовый слой сам не распознан —
+    # предупреждение OCR сохраняется.
+    textlayer_confirmed = {}
+    for d in docs:
+        if d.exam_date is None:
+            continue
+        for f in d.findings:
+            if (f.source_kind == "text_layer"
+                    and (f.value is not None or f.qualitative)
+                    and not (f.recognition or "").startswith("Не распознано")):
+                textlayer_confirmed.setdefault(f.analyte, []).append(d.exam_date)
+
+    def confirmed_by_textlayer(d, f):
+        # Более старый текстовый слой не скрывает предупреждение по более
+        # свежему OCR-документу (и наоборот — при отсутствии даты не скрываем).
+        dates = textlayer_confirmed.get(f.analyte, [])
+        return d.exam_date is not None and any(dt >= d.exam_date for dt in dates)
+
     to_verify = []
     for d in docs:
         for f in d.findings:
-            if f.recognition.startswith("Проверить") and first_time(d, f):
+            if (f.recognition.startswith("Проверить")
+                    and not confirmed_by_textlayer(d, f) and first_time(d, f)):
                 to_verify.append(f"{d.name}, стр. {f.source_page}: {f.analyte} = "
                                  f"{f.fmt()} — {f.recognition}")
     outside = [d.name for d in docs
@@ -172,7 +194,8 @@ def analyze_case(docs: List[Document], rules: List[Rule],
     unrec = []
     for d in docs:
         for f in d.findings:
-            if f.recognition.startswith("Не распознано") and first_time(d, f):
+            if (f.recognition.startswith("Не распознано")
+                    and not confirmed_by_textlayer(d, f) and first_time(d, f)):
                 unrec.append(f"{d.name}: {f.raw_name[:40]} — {f.recognition}")
     contradictions = _find_contradictions(docs)
 
