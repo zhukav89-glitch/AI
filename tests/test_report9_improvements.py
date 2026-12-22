@@ -68,6 +68,34 @@ class Report9ImprovementsTests(unittest.TestCase):
         result = analyze_case(docs, [], date(2026, 12, 22))
         self.assertEqual(len(result.unrecognized), 1)
 
+    def test_undated_ocr_warning_removed_when_value_matches_text_layer(self):
+        good = Finding("аст", "АСТ", value=34.7, value_raw="34.7", source_kind="text_layer",
+                       recognition="Подтверждено авто")
+        ocr_same = Finding("аст", "АСТ", value=34.7, value_raw="34.70", source_kind="ocr",
+                           recognition="Проверить (чтения расходятся: 34.70 / 340)")
+        docs = [
+            Document("text.pdf", doc_type="bio", source="text_layer",
+                     exam_date=date(2026, 4, 16), findings=[good]),
+            Document("scan-unknown-date.pdf", doc_type="bio", source="ocr",
+                     exam_date=None, findings=[ocr_same]),
+        ]
+        result = analyze_case(docs, [], date(2026, 12, 22))
+        self.assertEqual(result.to_verify, [])
+
+    def test_undated_ocr_warning_with_different_value_kept(self):
+        good = Finding("аст", "АСТ", value=34.7, value_raw="34.7", source_kind="text_layer",
+                       recognition="Подтверждено авто")
+        ocr_other = Finding("аст", "АСТ", value=340.0, value_raw="340", source_kind="ocr",
+                            recognition="Проверить (чтения расходятся: 34.70 / 340)")
+        docs = [
+            Document("text.pdf", doc_type="bio", source="text_layer",
+                     exam_date=date(2026, 4, 16), findings=[good]),
+            Document("scan-unknown-date.pdf", doc_type="bio", source="ocr",
+                     exam_date=None, findings=[ocr_other]),
+        ]
+        result = analyze_case(docs, [], date(2026, 12, 22))
+        self.assertEqual(len(result.to_verify), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

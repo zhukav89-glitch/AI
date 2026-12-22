@@ -163,19 +163,29 @@ def analyze_case(docs: List[Document], rules: List[Rule],
     # предупреждение OCR сохраняется.
     textlayer_confirmed = {}
     for d in docs:
-        if d.exam_date is None:
-            continue
         for f in d.findings:
             if (f.source_kind == "text_layer"
                     and (f.value is not None or f.qualitative)
                     and not (f.recognition or "").startswith("Не распознано")):
-                textlayer_confirmed.setdefault(f.analyte, []).append(d.exam_date)
+                textlayer_confirmed.setdefault(f.analyte, []).append((d.exam_date, f))
 
     def confirmed_by_textlayer(d, f):
         # Более старый текстовый слой не скрывает предупреждение по более
         # свежему OCR-документу (и наоборот — при отсутствии даты не скрываем).
-        dates = textlayer_confirmed.get(f.analyte, [])
-        return d.exam_date is not None and any(dt >= d.exam_date for dt in dates)
+        confirmed = textlayer_confirmed.get(f.analyte, [])
+        if d.exam_date is not None:
+            return any(dt is not None and dt >= d.exam_date for dt, _ in confirmed)
+        # Дата OCR-бланка не определена. Чтобы не скрыть неизвестный более
+        # свежий результат, снимаем предупреждение только при совпадении
+        # самого значения с подтверждённым текстовым чтением.
+        for _, text_value in confirmed:
+            if (f.value is not None and text_value.value is not None
+                    and abs(f.value - text_value.value) < 1e-9):
+                return True
+            if (f.qualitative and text_value.qualitative
+                    and f.qualitative.lower() == str(text_value.qualitative).lower()):
+                return True
+        return False
 
     to_verify = []
     for d in docs:
