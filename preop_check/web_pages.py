@@ -58,6 +58,7 @@ REGISTER_HTML = """<!DOCTYPE html>
   const password2 = document.getElementById('password2');
   const btn = document.getElementById('registerBtn');
   const msg = document.getElementById('registerMsg');
+  const TOKEN_KEY = 'preop_session_token';
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     msg.textContent = '';
@@ -84,6 +85,22 @@ REGISTER_HTML = """<!DOCTYPE html>
       if (!response.ok || !data.success) {
         if (response.status === 429) throw new Error('Слишком много попыток регистрации. Повторите через минуту.');
         throw new Error(data.error || 'Не удалось зарегистрироваться');
+      }
+      if (data.token) {
+        window.__preopAuthToken = data.token;
+        try { sessionStorage.setItem(TOKEN_KEY, data.token); } catch (ignored) {}
+        // Если сторонние cookie заблокированы в iframe, сразу открываем
+        // кабинет по Authorization-заголовку без перезагрузки.
+        const accountResponse = await fetch('/account', {
+          headers: {Authorization: 'Bearer ' + data.token}, cache: 'no-store'
+        });
+        if (accountResponse.ok) {
+          const html = await accountResponse.text();
+          if (html.includes('id="logout"')) {
+            document.open(); document.write(html); document.close();
+            return;
+          }
+        }
       }
       window.location.assign('/account');
     } catch (error) {
@@ -185,6 +202,30 @@ h2{font-size:17px;margin:0}
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
+  const TOKEN_KEY = 'preop_session_token';
+  let authToken = window.__preopAuthToken || '';
+  try { if (!authToken) authToken = sessionStorage.getItem(TOKEN_KEY) || ''; } catch (ignored) {}
+  window.__preopAuthToken = authToken;
+  function authHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    if (authToken) headers.Authorization = 'Bearer ' + authToken;
+    return headers;
+  }
+  function storeAuthToken(token) {
+    authToken = token || '';
+    window.__preopAuthToken = authToken;
+    try { if (authToken) sessionStorage.setItem(TOKEN_KEY, authToken); else sessionStorage.removeItem(TOKEN_KEY); } catch (ignored) {}
+  }
+  async function openAuthenticatedPage(url) {
+    try {
+      const response = await fetch(url, {headers: authHeaders(), cache: 'no-store'});
+      if (!response.ok) return false;
+      const html = await response.text();
+      if (!html.includes('id="logout"')) return false;
+      document.open(); document.write(html); document.close();
+      return true;
+    } catch (ignored) { return false; }
+  }
   let currentReport = '';
   let currentReportId = null;
   function esc(value) {
@@ -208,7 +249,7 @@ h2{font-size:17px;margin:0}
   }
   async function loadHistory() {
     $('historyMsg').textContent = 'Загрузка…';
-    const response = await fetch('/api/history', {headers: {'Accept': 'application/json'}});
+    const response = await fetch('/api/history', {headers: authHeaders({'Accept': 'application/json'})});
     if (response.status === 401) { window.location.assign('/'); return; }
     const data = await response.json();
     if (!response.ok || !data.success) throw new Error(data.error || 'Не удалось загрузить историю');
@@ -242,7 +283,7 @@ h2{font-size:17px;margin:0}
     }
   }
   async function openReport(id) {
-    const response = await fetch('/api/history/' + encodeURIComponent(id), {headers: {'Accept': 'application/json'}});
+    const response = await fetch('/api/history/' + encodeURIComponent(id), {headers: authHeaders({'Accept': 'application/json'})});
     if (response.status === 401) { window.location.assign('/'); return; }
     const data = await response.json();
     if (!response.ok || !data.success) throw new Error(data.error || 'Отчёт не найден');
@@ -283,7 +324,7 @@ h2{font-size:17px;margin:0}
     try {
       const response = await fetch('/api/account/password', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: authHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({current_password: currentPassword, new_password: newPassword})
       });
       if (response.status === 401) { window.location.assign('/'); return; }
@@ -293,6 +334,7 @@ h2{font-size:17px;margin:0}
       passwordMsg.textContent = data.message || 'Пароль изменён. Остальные сессии завершены.';
       passwordMsg.classList.add('ok');
       passwordForm.reset();
+      if (data.token) storeAuthToken(data.token);
     } catch (error) {
       passwordMsg.textContent = error.message || 'Не удалось сменить пароль';
     } finally {
@@ -319,7 +361,7 @@ h2{font-size:17px;margin:0}
       button.disabled = true;
       button.textContent = '…';
       try {
-        const response = await fetch('/api/history/' + encodeURIComponent(currentReportId) + '/export/' + encodeURIComponent(format));
+        const response = await fetch('/api/history/' + encodeURIComponent(currentReportId) + '/export/' + encodeURIComponent(format), {headers: authHeaders()});
         if (response.status === 401) { window.location.assign('/'); return; }
         if (!response.ok) {
           let data = {};
@@ -349,7 +391,12 @@ h2{font-size:17px;margin:0}
   });
   $('logout').onclick = async () => {
     $('logout').disabled = true;
-    try { await fetch('/api/logout', {method: 'POST'}); } finally { window.location.assign('/'); }
+    try { await fetch('/api/logout', {method: 'POST', headers: authHeaders()}); } finally { storeAuthToken(''); window.location.assign('/'); }
+  };
+  const back = document.querySelector('a.back');
+  if (back) back.onclick = async (event) => {
+    event.preventDefault();
+    if (!(await openAuthenticatedPage('/'))) window.location.assign('/');
   };
   formatUtcElements(document);
   loadHistory().catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });

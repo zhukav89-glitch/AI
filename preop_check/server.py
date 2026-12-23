@@ -78,7 +78,7 @@ pre{white-space:pre-wrap;font-family:inherit}
 .export-btn:hover{background:#f1f5f9}
 .export-btn:disabled{opacity:.45;cursor:default}
 </style></head><body><div class="wrap">
-<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
+<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" id="accountLink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
 <div class="sub">Проверка предоперационного обследования по приказу №41-ОД. Внутренний контур, данные не покидают сервер. Итоговое заключение выносит врач.</div>
 
@@ -121,6 +121,18 @@ pre{white-space:pre-wrap;font-family:inherit}
 </div></body>
 <script>
 let files=[];let comorbs=new Set();let historyId=null;
+// Резервная авторизация для браузеров, блокирующих сторонние cookie в iframe.
+let authToken=window.__preopAuthToken||'';
+try{if(!authToken)authToken=sessionStorage.getItem('preop_session_token')||''}catch(ignored){}
+window.__preopAuthToken=authToken;
+function authHeaders(extra){const h=Object.assign({},extra||{});if(authToken)h.Authorization='Bearer '+authToken;return h}
+function storeAuthToken(token){authToken=token||'';window.__preopAuthToken=authToken;try{if(authToken)sessionStorage.setItem('preop_session_token',authToken);else sessionStorage.removeItem('preop_session_token')}catch(ignored){}}
+async function openAuthenticatedPage(url){
+  try{const response=await fetch(url,{headers:authHeaders(),cache:'no-store'});if(!response.ok)return false;
+    const html=await response.text();if(!html.includes('id="logout"'))return false;
+    document.open();document.write(html);document.close();return true;
+  }catch(ignored){return false}
+}
 const $=id=>document.getElementById(id);
 function renderFiles(){$('fileList').innerHTML=files.map((f,i)=>`<li><span>${esc(f.name)} (${f.size<1048576?(f.size/1024).toFixed(0)+' КБ':(f.size/1048576).toFixed(1)+' МБ'})</span><span data-i="${i}" class="rm" style="cursor:pointer;color:#b91c1c">✕</span></li>`).join('');}
 $('fileInput').onchange=e=>{files.push(...e.target.files);renderFiles()};
@@ -162,7 +174,7 @@ $('run').onclick=async()=>{
       comorbidities:[...comorbs],files:[]};
     for(const f of files){const b64=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)});
       payload.files.push({name:f.name,type:f.type||'application/octet-stream',size:f.size,content:b64});}
-    const r=await fetch(window.location.origin+'/api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const r=await fetch(window.location.origin+'/api/analyze',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
     const raw=await r.text();let j={};try{j=JSON.parse(raw)}catch(ignored){}
     if(!r.ok||!j.success){
       if(r.status===504)throw new Error('Сервер не дождался окончания обработки. Загляните в личный кабинет позже или повторите запрос.');
@@ -186,7 +198,7 @@ async function downloadExport(format,button){
   if(!historyId)return;
   const original=button.textContent;button.disabled=true;button.textContent='…';
   try{
-    const r=await fetch(window.location.origin+'/api/history/'+historyId+'/export/'+format);
+    const r=await fetch(window.location.origin+'/api/history/'+historyId+'/export/'+format,{headers:authHeaders()});
     if(r.status===401){window.location.reload();return}
     if(!r.ok){let d={};try{d=await r.json()}catch(ignored){}throw new Error(d.error||'Не удалось скачать файл')}
     const blob=await r.blob();
@@ -197,7 +209,8 @@ async function downloadExport(format,button){
   finally{button.disabled=false;button.textContent=original}
 }
 document.querySelectorAll('.export-btn').forEach(btn=>{btn.onclick=()=>downloadExport(btn.dataset.exportFormat,btn)});
-$('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST'}); } finally { window.location.reload(); } };
+$('accountLink').onclick=async(e)=>{e.preventDefault();if(!(await openAuthenticatedPage('/account')))window.location.reload()};
+$('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST',headers:authHeaders()}); } finally { storeAuthToken('');window.location.reload(); } };
 </script></html>"""
 
 LOGIN_HTML = """<!DOCTYPE html>
@@ -243,6 +256,33 @@ button:disabled{opacity:.55;cursor:wait}
   const pass = document.getElementById('password');
   const btn = document.getElementById('loginBtn');
   const msg = document.getElementById('loginMsg');
+  const TOKEN_KEY = 'preop_session_token';
+  function saveAuthToken(token) {
+    window.__preopAuthToken = token || '';
+    try { if (token) sessionStorage.setItem(TOKEN_KEY, token); else sessionStorage.removeItem(TOKEN_KEY); } catch (ignored) {}
+  }
+  function savedAuthToken() {
+    if (window.__preopAuthToken) return window.__preopAuthToken;
+    try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (ignored) { return ''; }
+  }
+  async function showAuthenticatedApp(token) {
+    try {
+      const response = await fetch('/', {headers: {Authorization: 'Bearer ' + token}, cache: 'no-store'});
+      if (!response.ok) return false;
+      const html = await response.text();
+      if (!html.includes('id="logout"')) return false;
+      window.__preopAuthToken = token;
+      document.open(); document.write(html); document.close();
+      return true;
+    } catch (ignored) { return false; }
+  }
+  async function resumeByBearer() {
+    const token = savedAuthToken();
+    if (!token) return false;
+    if (await showAuthenticatedApp(token)) return true;
+    saveAuthToken('');
+    return false;
+  }
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     msg.textContent = '';
@@ -263,6 +303,10 @@ button:disabled{opacity:.55;cursor:wait}
         if (response.status === 429) throw new Error('Слишком много попыток входа. Повторите через минуту.');
         throw new Error(data.error || 'Не удалось выполнить вход');
       }
+      if (data.token) {
+        saveAuthToken(data.token);
+        if (await showAuthenticatedApp(data.token)) return;
+      }
       window.location.reload();
     } catch (error) {
       msg.textContent = error.message || 'Не удалось выполнить вход';
@@ -272,6 +316,7 @@ button:disabled{opacity:.55;cursor:wait}
       btn.disabled = false;
     }
   });
+  resumeByBearer();
 })();
 </script>
 </body></html>"""
@@ -313,15 +358,26 @@ class Handler(BaseHTTPRequestHandler):
         try:
             cookie.load(self.headers.get("Cookie", ""))
         except CookieError:
-            return None
+            cookie = SimpleCookie()
         morsel = cookie.get(authlib.COOKIE_NAME)
-        if not morsel:
-            return None
-        try:
-            return authlib.verify_session(morsel.value)
-        except Exception:
-            logging.exception("session verification error")
-            return None
+        if morsel:
+            try:
+                username = authlib.verify_session(morsel.value)
+                if username:
+                    return username
+            except Exception:
+                logging.exception("session verification error")
+        # Резерв для браузеров, блокирующих сторонние cookie в iframe
+        # (Яндекс.Браузер/Safari и т.п.): тот же HMAC-токен в Authorization.
+        authorization = self.headers.get("Authorization", "")
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+            if token:
+                try:
+                    return authlib.verify_session(token)
+                except Exception:
+                    logging.exception("bearer session verification error")
+        return None
 
     def _read_json(self, limit: int):
         try:
@@ -561,7 +617,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(
             200,
             {"success": True, "username": user["username"],
-             "display_name": user.get("display_name") or user["username"]},
+             "display_name": user.get("display_name") or user["username"],
+             "token": token},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 
@@ -605,7 +662,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(
             201,
             {"success": True, "username": user["username"],
-             "display_name": user["display_name"]},
+             "display_name": user["display_name"], "token": token},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 
@@ -652,7 +709,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(
             200,
             {"success": True,
-             "message": "Пароль изменён. Текущая сессия сохранена, остальные сессии завершены."},
+             "message": "Пароль изменён. Текущая сессия сохранена, остальные сессии завершены.",
+             "token": token},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 
