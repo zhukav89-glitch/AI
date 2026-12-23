@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 log = logging.getLogger("preop.text")
 
@@ -86,10 +86,31 @@ class TextExtractor:
     def __init__(self, settings=None):
         self.settings = settings
         self._last_ocr_error = None
+        self._progress: Optional[Callable[[dict], None]] = None
+        self._current_name = ""
         if pytesseract and settings and settings.tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
 
-    def extract(self, name: str, data: bytes) -> ExtractedDoc:
+    def _emit(self, event_type: str, **data) -> None:
+        """Сообщает наблюдателю о странице/этапе; сбой наблюдателя не критичен."""
+        callback = self._progress
+        if callback is None:
+            return
+        try:
+            callback({"type": event_type, **data})
+        except Exception:
+            log.exception("Ошибка обработчика прогресса OCR")
+
+    def _activity(self, stage: str, done: int, total: int, **data) -> None:
+        self._emit("activity", stage=stage, done=max(0, int(done)),
+                   total=max(1, int(total)), **data)
+
+    def extract(self, name: str, data: bytes,
+                progress: Optional[Callable[[dict], None]] = None) -> ExtractedDoc:
+        previous = self._progress
+        previous_name = self._current_name
+        self._progress = progress
+        self._current_name = name
         low = name.lower()
         try:
             if data[:4] == b"%PDF" and pymupdf:
@@ -100,12 +121,17 @@ class TextExtractor:
         except Exception as e:
             log.error("Ошибка извлечения %s: %s", name, e)
             return ExtractedDoc(name=name, error=str(e))
+        finally:
+            self._progress = previous
+            self._current_name = previous_name
 
     # ---------- PDF: сначала текстовый слой, OCR только при необходимости ----------
     def _from_pdf(self, name: str, data: bytes) -> ExtractedDoc:
         doc = ExtractedDoc(name=name)
         pdf = pymupdf.open(stream=data, filetype="pdf")
         max_pages = min(len(pdf), self.settings.max_pdf_pages if self.settings else 15)
+        self._emit("log", level="info", stage="ИЗВЛЕЧЕНИЕ",
+                   message=f"{name}: PDF, страниц в файле {len(pdf)}, к обработке {max_pages}")
         if max_pages < len(pdf):
             doc.ocr_error = f"Обработано только {max_pages} из {len(pdf)} страниц: превышен лимит"
         for i in range(max_pages):
@@ -115,19 +141,33 @@ class TextExtractor:
             # не считаем текстом -> отправляем страницу на OCR
             visible = re.sub(r"[\s\u200b-\u200f\u2060\ufeff\u00ad\x00]", "", layer)
             if len(visible) >= 20:
+                self._activity("Текстовый слой PDF", i, max_pages, current_page=i + 1,
+                               message=f"{name}: стр. {i + 1}/{max_pages} — текстовый слой")
                 doc.pages.append(PageText(page=i + 1, text=layer, source="text_layer"))
+                self._activity("Текстовый слой PDF", i + 1, max_pages, current_page=i + 1,
+                               message=f"{name}: стр. {i + 1}/{max_pages} — текст готов")
                 continue
             # нет слоя (скан) -> рендерим в картинку и распознаем
+            self._activity("OCR Tesseract", i, max_pages, current_page=i + 1,
+                           message=f"{name}: стр. {i + 1}/{max_pages} — OCR Tesseract")
             pix = page.get_pixmap(matrix=pymupdf.Matrix(3, 3))
             img_bytes = pix.tobytes("png")
             pt = self._image_to_page(i + 1, img_bytes)
             del pix, img_bytes
             if pt:
                 doc.pages.append(pt)
+                conf = (f", уверенность {pt.confidence:.0f}%" if pt.confidence is not None else "")
+                self._emit("log", level="warning" if self._is_poor(pt) else "success",
+                           stage="OCR TESSERACT",
+                           message=f"{name}: стр. {i + 1}/{max_pages} — распознано{conf}")
             else:
                 if not doc.ocr_error:
                     doc.ocr_error = self._last_ocr_error or "OCR вернул пустой результат"
                 doc.pages.append(PageText(page=i + 1, text="", source="none"))
+                self._emit("log", level="warning", stage="OCR TESSERACT",
+                           message=f"{name}: стр. {i + 1}/{max_pages} — текст не получен")
+            self._activity("OCR Tesseract", i + 1, max_pages, current_page=i + 1,
+                           message=f"{name}: стр. {i + 1}/{max_pages} — первичный OCR завершён")
         poor_pages = [i for i, page in enumerate(doc.pages)
                       if page.source == "none" or
                       (page.source == "ocr" and self._is_poor(page))]
@@ -135,6 +175,12 @@ class TextExtractor:
             # Строгая последовательность: Tesseract уже завершил работу,
             # только после этого запускаются RapidOCR и OCRmyPDF.
             self._recheck_pdf_pages(doc, pdf, poor_pages)
+        sources = [page.source for page in doc.pages]
+        self._emit("log", level="info" if not doc.ocr_error else "warning",
+                   stage="ИЗВЛЕЧЕНО ТЕКСТА",
+                   message=(f"{name}: готово — страниц {len(doc.pages)}, текстовый слой "
+                            f"{sources.count('text_layer')}, OCR {sources.count('ocr')}, "
+                            f"без текста {sources.count('none')}"))
         pdf.close()
         return doc
 
@@ -241,6 +287,9 @@ class TextExtractor:
         if not exe:
             log.info("RapidOCR не установлен — второй движок пропущен")
             return results
+        total = len(page_indices)
+        self._emit("log", level="info", stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: RapidOCR проверяет страниц: {total}")
         try:
             with tempfile.TemporaryDirectory(prefix="preop-rapidocr-") as tmp:
                 env = os.environ.copy()
@@ -248,7 +297,11 @@ class TextExtractor:
                 env["XDG_CACHE_HOME"] = os.path.join(tmp, "cache")
                 env["PYTHONIOENCODING"] = "utf-8"
                 os.makedirs(env["XDG_CACHE_HOME"], exist_ok=True)
-                for index in page_indices:
+                for position, index in enumerate(page_indices):
+                    self._activity("RapidOCR — второе чтение", position, total,
+                                   current_page=index + 1,
+                                   message=(f"{self._current_name}: RapidOCR, страница "
+                                            f"{index + 1} ({position + 1}/{total})"))
                     try:
                         pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(3, 3))
                         image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
@@ -258,11 +311,17 @@ class TextExtractor:
                         text = self._rapidocr_text_from_file(exe, image_path, tmp, env)
                         if text:
                             results[index] = text
+                        self._activity("RapidOCR — второе чтение", position + 1, total,
+                                       current_page=index + 1,
+                                       message=(f"{self._current_name}: RapidOCR, страница "
+                                                f"{index + 1} проверена"))
                     except Exception as exc:
                         log.warning("RapidOCR fallback, страница %s: %s: %s",
                                     index + 1, type(exc).__name__, exc)
         except Exception as exc:
             log.warning("RapidOCR fallback: %s: %s", type(exc).__name__, exc)
+        self._emit("log", level="info" if results else "warning", stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: RapidOCR прочитал страниц {len(results)} из {total}")
         return results
 
     def _ocrmypdf_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
@@ -276,6 +335,12 @@ class TextExtractor:
             return results
         lang = self.settings.ocr_lang if self.settings else "rus+eng"
         timeout = min(3600, max(self.OCRMYPDF_TIMEOUT, 180 * len(page_indices)))
+        self._emit("log", level="info", stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                   message=(f"{self._current_name}: OCRmyPDF обрабатывает страниц: "
+                            f"{len(page_indices)} — это может занять время"))
+        self._activity("OCRmyPDF — второе чтение", 0, len(page_indices),
+                       message=(f"{self._current_name}: OCRmyPDF обрабатывает "
+                                f"страниц: {len(page_indices)}"))
         try:
             with tempfile.TemporaryDirectory(prefix="preop-ocrmypdf-") as tmp:
                 source_path = os.path.join(tmp, "pages.pdf")
@@ -304,6 +369,8 @@ class TextExtractor:
                 if proc.returncode != 0:
                     detail = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
                     log.warning("OCRmyPDF fallback завершился с кодом %s: %s", proc.returncode, detail)
+                    self._emit("log", level="warning", stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                               message=f"{self._current_name}: OCRmyPDF завершился с ошибкой")
                     return results
                 candidate = pymupdf.open(output_path)
                 if len(candidate) != len(page_indices):
@@ -316,8 +383,16 @@ class TextExtractor:
                     if text:
                         results[page_index] = text
                 candidate.close()
+                self._activity("OCRmyPDF — второе чтение", len(page_indices), len(page_indices),
+                               message=f"{self._current_name}: OCRmyPDF завершил работу")
+                self._emit("log", level="info" if results else "warning",
+                           stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                           message=(f"{self._current_name}: OCRmyPDF получил текст "
+                                    f"со страниц {len(results)} из {len(page_indices)}"))
         except subprocess.TimeoutExpired:
             log.warning("OCRmyPDF fallback: превышен таймаут %s сек", timeout)
+            self._emit("log", level="warning", stage="ВТОРОЕ ЧТЕНИЕ OCR",
+                       message=f"{self._current_name}: OCRmyPDF превысил таймаут")
         except Exception as exc:
             log.warning("OCRmyPDF fallback: %s: %s", type(exc).__name__, exc)
         return results
@@ -391,6 +466,9 @@ class TextExtractor:
         pending = [i for i in page_indices if (i + 1) not in doc.rechecked_pages]
         if not pending:
             return 0
+        self._emit("log", level="info", stage="ПЕРЕПРОВЕРА OCR",
+                   message=(f"{doc.name}: второе чтение слабых страниц — "
+                            f"{', '.join(str(i + 1) for i in pending)}"))
         self._release_unused_memory()
         rapid = self._rapidocr_candidates(pdf, pending)
         self._release_unused_memory()
@@ -399,9 +477,14 @@ class TextExtractor:
         for index in pending:
             if self._apply_secondary_page(doc, index, rapid.get(index, ""), ocr.get(index, "")):
                 changed += 1
+        self._emit("log", level="success" if changed else "warning",
+                   stage="ПЕРЕПРОВЕРА OCR",
+                   message=(f"{doc.name}: проверено слабых страниц {len(pending)}, "
+                            f"улучшено {changed}"))
         return changed
 
-    def recheck_pages(self, doc: ExtractedDoc, data: bytes, pages: List[int]) -> bool:
+    def recheck_pages(self, doc: ExtractedDoc, data: bytes, pages: List[int],
+                      progress: Optional[Callable[[dict], None]] = None) -> bool:
         """Повторно проверяет указанные страницы документа после первого разбора.
 
         Используется оркестратором, когда Tesseract прочитал страницу с нормальной
@@ -417,6 +500,9 @@ class TextExtractor:
         if not pending:
             return False
         before = len(doc.secondary_changed_pages)
+        previous = self._progress
+        if progress is not None:
+            self._progress = progress
         try:
             if data[:4] == b"%PDF" and pymupdf:
                 pdf = pymupdf.open(stream=data, filetype="pdf")
@@ -426,6 +512,8 @@ class TextExtractor:
                 self._recheck_image_pages(doc, data, pending)
         except Exception as exc:
             log.warning("Повторная OCR-проверка: %s: %s", type(exc).__name__, exc)
+        finally:
+            self._progress = previous
         return len(doc.secondary_changed_pages) > before
 
     def _recheck_image_pages(self, doc: ExtractedDoc, data: bytes, page_indices: List[int]):
@@ -454,11 +542,22 @@ class TextExtractor:
     # ---------- Изображение ----------
     def _from_image(self, name: str, data: bytes) -> ExtractedDoc:
         doc = ExtractedDoc(name=name)
+        self._emit("log", level="info", stage="ИЗВЛЕЧЕНИЕ",
+                   message=f"{name}: изображение, запускаю OCR Tesseract")
+        self._activity("OCR Tesseract", 0, 1, current_page=1,
+                       message=f"{name}: OCR изображения")
         pt = self._image_to_page(1, data)
         if pt:
             doc.pages.append(pt)
+            conf = (f", уверенность {pt.confidence:.0f}%" if pt.confidence is not None else "")
+            self._emit("log", level="success", stage="OCR TESSERACT",
+                       message=f"{name}: изображение распознано{conf}")
         else:
             doc.error = "Не удалось распознать изображение"
+            self._emit("log", level="warning", stage="OCR TESSERACT",
+                       message=f"{name}: не удалось распознать изображение")
+        self._activity("OCR Tesseract", 1, 1, current_page=1,
+                       message=f"{name}: первичный OCR изображения завершён")
         return doc
 
     def _image_to_page(self, page_num: int, img_bytes: bytes) -> Optional[PageText]:

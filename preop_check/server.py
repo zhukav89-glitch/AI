@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
@@ -18,6 +20,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)
 import auth as authlib                           # noqa: E402
 from exporters import export_report              # noqa: E402
 import history as history_store                  # noqa: E402
+from monitoring import JobRegistry                # noqa: E402
 from orchestrator import Orchestrator            # noqa: E402
 from settings import Settings                    # noqa: E402
 from web_pages import ACCOUNT_HTML, REGISTER_HTML  # noqa: E402
@@ -26,6 +29,60 @@ MAX_ANALYZE_BODY_BYTES = 64 * 1024 * 1024
 
 settings = Settings.from_env()
 orchestrator = Orchestrator(settings)
+jobs = JobRegistry()
+
+
+def _persist_analysis_history(username, payload, result):
+    """Сохраняет историю; сбой сохранения не отменяет готовый отчёт."""
+    try:
+        return history_store.add_request(username, {
+            "direction": payload.get("direction") or "",
+            "operation": payload.get("operation") or "",
+            "anesthesia": payload.get("anesthesia") or "",
+            "surgery_date": payload.get("surgery_date") or "",
+            "comorbidities": payload.get("comorbidities") or [],
+            "files": payload.get("files") or [],
+        }, result)
+    except Exception:
+        logging.exception("history save error")
+        return None
+
+
+def _run_analysis_job(job_id, username, payload):
+    """Фоновая обработка для онлайн-мониторинга. У каждого задания свой Orchestrator."""
+    jobs.start(job_id)
+    started = time.monotonic()
+    files = payload.get("files") or []
+    logging.info("analysis job %s started user=%r files=%d", job_id, username, len(files))
+    try:
+        runner = Orchestrator(settings)
+        result = runner.process(
+            files=files,
+            direction=payload.get("direction") or "",
+            operation=payload.get("operation") or "",
+            anesthesia=payload.get("anesthesia") or "",
+            surgery_date_str=payload.get("surgery_date") or "",
+            comorbidity_keys=payload.get("comorbidities") or [],
+            progress=lambda event: jobs.emit(job_id, event),
+        )
+        history_id = _persist_analysis_history(username, payload, result)
+        response_payload = dict(result)
+        if history_id is not None:
+            response_payload["history_id"] = history_id
+            jobs.emit(job_id, {"type": "log", "level": "success", "stage": "ИСТОРИЯ",
+                               "message": f"Результат сохранён в истории, запись № {history_id}"})
+        else:
+            jobs.emit(job_id, {"type": "log", "level": "warning", "stage": "ИСТОРИЯ",
+                               "message": "Отчёт готов, но сохранить его в истории не удалось"})
+        docs_count = len(response_payload.get("docs") or [])
+        jobs.emit(job_id, {"type": "log", "level": "success", "stage": "ЗАВЕРШЕНО",
+                           "message": f"Обработка завершена: документов {docs_count}"})
+        jobs.finish(job_id, response_payload)
+        logging.info("analysis job %s completed in %.1fs documents=%d history=%s",
+                     job_id, time.monotonic() - started, docs_count, history_id)
+    except Exception:
+        logging.exception("analysis job %s error after %.1fs", job_id, time.monotonic() - started)
+        jobs.fail(job_id)
 
 DIRECTIONS = ["хирургия", "урология", "гинекология", "пластика"]
 COMORB_KEYS = [
@@ -77,6 +134,52 @@ pre{white-space:pre-wrap;font-family:inherit}
 .export-btn{padding:7px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0b2b3d;cursor:pointer;font-size:13px}
 .export-btn:hover{background:#f1f5f9}
 .export-btn:disabled{opacity:.45;cursor:default}
+.monitor-panel{padding:0;overflow:hidden;border:1px solid #d9e3f0}
+.monitor-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:17px 20px 14px;background:linear-gradient(135deg,#f8fbff,#edf4ff)}
+.monitor-head h2{font-size:18px;margin:2px 0 0}
+.monitor-kicker{font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:#315a9a}
+.monitor-meta{display:flex;align-items:center;gap:10px;white-space:nowrap}
+.monitor-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#e2e8f0;color:#475569}
+.monitor-badge.running{background:#dbeafe;color:#1d4ed8}
+.monitor-badge.done{background:#dcfce7;color:#166534}
+.monitor-badge.warning{background:#fef3c7;color:#92400e}
+.monitor-badge.error{background:#fee2e2;color:#b91c1c}
+.monitor-elapsed{font-size:12px;color:#5a6e85;font-variant-numeric:tabular-nums;min-width:48px;text-align:right}
+.monitor-body{padding:15px 20px 0}
+.m-progress-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline;font-size:13px}
+#monitorStage{font-weight:700;color:#173b67}
+#monitorPercent{font-weight:700;color:#1d4ed8;font-variant-numeric:tabular-nums}
+.m-bar{height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:8px 0 7px}
+#monitorBar{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#2563eb,#22c55e);transition:width .35s ease}
+.monitor-message{font-size:13px;line-height:1.45;color:#49647d;min-height:20px;overflow-wrap:anywhere}
+.m-caption{display:flex;justify-content:space-between;gap:12px;margin:15px 0 6px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#64748b}
+.m-caption span:last-child{font-weight:400;letter-spacing:0;text-transform:none}
+.m-docs{display:flex;flex-direction:column;gap:6px;max-height:270px;overflow:auto}
+.m-doc{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:10px;padding:8px 10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc}
+.m-doc-num{width:24px;height:24px;display:flex;align-items:center;justify-content:center;border-radius:7px;background:#e0eaff;color:#1e4fa3;font-size:12px;font-weight:700}
+.m-doc-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m-doc-sub{font-size:12px;color:#64748b;margin-top:2px;overflow-wrap:anywhere}
+.m-doc-side{display:flex;flex-direction:column;align-items:flex-end;gap:3px;text-align:right}
+.m-doc-status{font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;white-space:nowrap;background:#e2e8f0;color:#475569}
+.m-doc-more{font-size:11px;color:#64748b;max-width:260px}
+.m-doc.status-processing{border-color:#bfdbfe;background:#eff6ff}
+.m-doc.status-processing .m-doc-status{background:#dbeafe;color:#1d4ed8}
+.m-doc.status-extracted .m-doc-status,.m-doc.status-parsed .m-doc-status{background:#e0e7ff;color:#3730a3}
+.m-doc.status-done .m-doc-status{background:#dcfce7;color:#166534}
+.m-doc.status-warning{border-color:#fde68a;background:#fffbeb}
+.m-doc.status-warning .m-doc-status{background:#fef3c7;color:#92400e}
+.m-doc.status-error{border-color:#fecaca;background:#fef2f2}
+.m-doc.status-error .m-doc-status{background:#fee2e2;color:#b91c1c}
+.m-empty,.m-log-empty{font-size:12px;color:#8196aa;padding:6px 0}
+.m-log{min-height:132px;max-height:280px;overflow:auto;margin-bottom:18px;border:1px solid #1e293b;border-radius:10px;background:#0b172a;padding:9px 12px;color:#d7e4f4;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+.m-log-line{display:grid;grid-template-columns:62px 152px minmax(0,1fr);gap:8px;padding:1px 0}
+.m-log-time{color:#7f9cbd;font-variant-numeric:tabular-nums}
+.m-log-stage{color:#7dd3fc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m-log-message{overflow-wrap:anywhere}
+.m-log-line.level-success .m-log-message{color:#86efac}
+.m-log-line.level-warning .m-log-message{color:#fcd34d}
+.m-log-line.level-error .m-log-message{color:#fca5a5}
+@media(max-width:680px){.monitor-head{align-items:flex-start;flex-direction:column}.monitor-meta{width:100%;justify-content:space-between}.m-log-line{grid-template-columns:54px minmax(0,1fr)}.m-log-stage{grid-column:2}.m-log-message{grid-column:2}.m-doc{grid-template-columns:26px minmax(0,1fr)}.m-doc-side{grid-column:2;align-items:flex-start;text-align:left;flex-direction:row;flex-wrap:wrap}.m-doc-more{max-width:100%}}
 </style></head><body><div class="wrap">
 <div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" id="accountLink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
@@ -103,6 +206,22 @@ pre{white-space:pre-wrap;font-family:inherit}
 <ul class="files" id="fileList"></ul>
 <button class="primary" id="run">Проверить обследование</button>
 <div class="status" id="status"></div>
+</div>
+
+<div class="panel monitor-panel" id="monitorPanel">
+<div class="monitor-head">
+ <div><div class="monitor-kicker">Онлайн-мониторинг</div><h2>Обработка документов</h2></div>
+ <div class="monitor-meta"><span class="monitor-badge" id="monitorBadge">Ожидание</span><span class="monitor-elapsed" id="monitorElapsed">00:00</span></div>
+</div>
+<div class="monitor-body">
+ <div class="m-progress-top"><span id="monitorStage">Система готова</span><span id="monitorPercent">0%</span></div>
+ <div class="m-bar"><div id="monitorBar"></div></div>
+ <div class="monitor-message" id="monitorMessage">Загрузите документы и нажмите «Проверить обследование» — здесь появится текущий этап, статусы файлов и журнал обработки.</div>
+ <div class="m-caption"><span>Документы в обработке</span><span id="monitorCount"></span></div>
+ <div class="m-docs" id="monitorDocs"><div class="m-empty">Файлы ещё не выбраны</div></div>
+ <div class="m-caption"><span>Журнал обработки</span><span>обновляется автоматически</span></div>
+ <div class="m-log" id="monitorLog" role="log" aria-live="polite"><div class="m-log-empty">Журнал пуст. Начните проверку обследования.</div></div>
+</div>
 </div>
 
 <div class="panel hidden" id="resultPanel">
@@ -162,38 +281,131 @@ function mdTable(md){
 (function(){const t=new Date();const p=n=>String(n).padStart(2,'0');
   if(!$('surgeryDate').value)$('surgeryDate').value=t.getFullYear()+'-'+p(t.getMonth()+1)+'-'+p(t.getDate());})();
 
+let monitorStartedAt=Date.now(),monitorJobId='',monitorLogSeq=0;
+const MONITOR_LABELS={waiting:'Ожидает',processing:'Обрабатывается',extracted:'Текст извлечён',parsed:'Разобран',done:'Готово',warning:'С замечаниями',error:'Ошибка'};
+function durationText(seconds){const total=Math.max(0,Math.floor(Number(seconds)||0)),m=Math.floor(total/60),s=String(total%60).padStart(2,'0');return String(m).padStart(2,'0')+':'+s}
+function shortSize(n){n=Number(n)||0;return n<1048576?(n/1024).toFixed(0)+' КБ':(n/1048576).toFixed(1)+' МБ'}
+function appendClientLog(level,stage,message){
+  const box=$('monitorLog');const empty=box.querySelector('.m-log-empty');if(empty)empty.remove();
+  const line=document.createElement('div');line.className='m-log-line level-'+level;
+  const t=document.createElement('span');t.className='m-log-time';t.textContent=new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const st=document.createElement('span');st.className='m-log-stage';st.textContent=stage;
+  const ms=document.createElement('span');ms.className='m-log-message';ms.textContent=message;
+  line.append(t,st,ms);box.appendChild(line);box.scrollTop=box.scrollHeight;
+}
+function renderMonitorDocs(docs){
+  const box=$('monitorDocs');
+  if(!docs.length){box.innerHTML='<div class="m-empty">Файлы ещё не выбраны</div>';return}
+  box.innerHTML=docs.map((d,i)=>{
+    const status=d.status||'waiting',label=MONITOR_LABELS[status]||status;
+    const pages=d.pages_total?'стр. '+Math.min(d.pages_done||0,d.pages_total)+' / '+d.pages_total:'';
+    const sub=[d.stage||label,pages,d.warning?String(d.warning):''].filter(Boolean).join(' · ');
+    const meta=[];if(d.kind)meta.push(d.kind);if(d.size)meta.push(shortSize(d.size));
+    if(d.documents!=null)meta.push('частей: '+d.documents);if(d.findings!=null)meta.push('показателей: '+d.findings);
+    return '<div class="m-doc status-'+esc(status)+'"><div class="m-doc-num">'+(i+1)+'</div><div><div class="m-doc-name" title="'+esc(d.name)+'">'+esc(d.name)+'</div><div class="m-doc-sub">'+esc(sub)+'</div></div><div class="m-doc-side"><span class="m-doc-status">'+esc(label)+'</span><span class="m-doc-more">'+esc(meta.join(' · '))+'</span></div></div>';
+  }).join('');
+}
+function renderMonitorLogs(logs){
+  const box=$('monitorLog');let added=false;
+  for(const entry of logs){
+    if((entry.seq||0)<=monitorLogSeq)continue;
+    if(!added&&monitorLogSeq===0)box.innerHTML='';
+    const line=document.createElement('div');line.className='m-log-line level-'+esc(entry.level||'info');
+    const t=document.createElement('span');t.className='m-log-time';t.textContent=new Date((entry.ts||0)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    const st=document.createElement('span');st.className='m-log-stage';st.textContent=entry.stage||'';st.title=entry.stage||'';
+    const ms=document.createElement('span');ms.className='m-log-message';ms.textContent=entry.message||'';
+    line.append(t,st,ms);box.appendChild(line);added=true;monitorLogSeq=Math.max(monitorLogSeq,entry.seq||0);
+  }
+  if(added)box.scrollTop=box.scrollHeight;
+}
+function renderMonitor(job){
+  if(!job)return;
+  if(job.id&&job.id!==monitorJobId){monitorJobId=job.id;monitorLogSeq=0;$('monitorLog').innerHTML='<div class="m-log-empty">Ожидание первых событий…</div>'}
+  const status=job.status||'queued',percent=Math.max(0,Math.min(100,Math.round(Number(job.percent)||0)));
+  $('monitorBar').style.width=percent+'%';$('monitorPercent').textContent=percent+'%';
+  $('monitorStage').textContent=job.stage||'Обработка';$('monitorMessage').textContent=job.message||'';
+  let badgeClass=status,label='Ожидание';
+  if(status==='queued'){label='В очереди'}
+  else if(status==='running'){label='Идёт обработка'}
+  else if(status==='done'){label='Готово';if(((job.result||{}).status||'').includes('НЕПОЛНОЕ')){badgeClass='warning';label='Готово с замечаниями'}}
+  else if(status==='error'){label='Ошибка'}
+  $('monitorBadge').className='monitor-badge '+badgeClass;$('monitorBadge').textContent=label;
+  if(job.elapsed_seconds!=null){monitorStartedAt=Date.now()-Math.max(0,Number(job.elapsed_seconds)||0)*1000;$('monitorElapsed').textContent=durationText(job.elapsed_seconds)}
+  const docs=job.documents||[];$('monitorCount').textContent=docs.length?('файлов: '+docs.length):'';
+  renderMonitorDocs(docs);renderMonitorLogs(job.logs||[]);
+}
+function beginMonitor(){
+  monitorStartedAt=Date.now();monitorJobId='local-'+Date.now();monitorLogSeq=0;
+  renderMonitor({id:monitorJobId,status:'running',stage:'ПОДГОТОВКА ФАЙЛОВ',message:'Документы читаются и передаются на сервер…',percent:0,elapsed_seconds:0,
+    documents:files.map((f,i)=>({index:i,name:f.name,status:'waiting',stage:'Ожидает отправки',pages_done:0,pages_total:null,size:f.size,kind:(f.name.split('.').pop()||'ФАЙЛ').toUpperCase()})),logs:[]});
+  $('monitorLog').innerHTML='<div class="m-log-empty">Подготовка документов к отправке…</div>';
+}
+async function pollAnalysisJob(jobId){
+  let failures=0;
+  while(true){
+    let response;
+    try{
+      response=await fetch('/api/analysis/'+encodeURIComponent(jobId),{headers:authHeaders({'Accept':'application/json'}),cache:'no-store'});
+    }catch(networkError){
+      failures++;
+      if(failures<=10){$('monitorMessage').textContent='Связь с сервером прервана, переподключаемся…';await new Promise(resolve=>setTimeout(resolve,1000));continue}
+      throw new Error('Не удалось получить статус обработки');
+    }
+    if(response.status===401){window.location.reload();throw new Error('Сессия завершена')}
+    let data={};try{data=await response.json()}catch(ignored){}
+    if(!response.ok||!data.success)throw new Error(data.error||('Ошибка мониторинга (HTTP '+response.status+')'));
+    const job=data.job;renderMonitor(job);
+    if(job.status==='done')return job.result;
+    if(job.status==='error')throw new Error(job.error||'Ошибка обработки документа');
+    failures=0;await new Promise(resolve=>setTimeout(resolve,500));
+  }
+}
+function showResult(j){
+  $('resultPanel').classList.remove('hidden');
+  const summary=j.report_markdown||'';
+  const tblStart=summary.indexOf('| №'),tblEnd=summary.indexOf('## В.');
+  $('tab-table').innerHTML=mdTable(tblStart>=0?summary.slice(tblStart,tblEnd>0?tblEnd:undefined):summary);
+  $('tab-summary').textContent=summary;
+  $('tab-json').textContent=JSON.stringify(j.audit||j,null,2);
+  const activeTab=(document.querySelector('.tab.on')||{dataset:{tab:'table'}}).dataset.tab;
+  ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
+  historyId=Number.isInteger(j.history_id)?j.history_id:null;
+  document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=!historyId});
+}
 $('run').onclick=async()=>{
   if(!files.length){alert('Прикрепите документы');return}
-  const startedAt=Date.now();
-  const progressText=()=>{const total=Math.floor((Date.now()-startedAt)/1000),m=Math.floor(total/60),s=String(total%60).padStart(2,'0');return 'Идёт обработка документов… прошло '+m+' мин '+s+' сек. Сканы могут обрабатываться несколько минут — не закрывайте вкладку.'};
   historyId=null;document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=true});
-  $('run').disabled=true;$('status').textContent=progressText();
-  const timer=setInterval(()=>{$('status').textContent=progressText()},1000);
+  $('run').disabled=true;$('status').textContent='Идёт обработка документов — подробности в онлайн-мониторе ниже.';
+  beginMonitor();
+  const timer=setInterval(()=>{$('monitorElapsed').textContent=durationText((Date.now()-monitorStartedAt)/1000)},500);
   try{
-    const payload={action:'analyze',direction:$('direction').value,operation:$('operation').value,
+    const payload={action:'analyze',async:true,direction:$('direction').value,operation:$('operation').value,
       anesthesia:$('anesthesia').value,surgery_date:$('surgeryDate').value,
       comorbidities:[...comorbs],files:[]};
-    for(const f of files){const b64=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)});
-      payload.files.push({name:f.name,type:f.type||'application/octet-stream',size:f.size,content:b64});}
+    for(let i=0;i<files.length;i++){
+      const f=files[i];
+      $('monitorStage').textContent='ПОДГОТОВКА ДАННЫХ';$('monitorMessage').textContent='Чтение файла '+(i+1)+' из '+files.length+': '+f.name;$('status').textContent='Подготовка файлов: '+(i+1)+' из '+files.length;
+      const b64=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)});
+      payload.files.push({name:f.name,type:f.type||'application/octet-stream',size:f.size,content:b64});
+    }
+    $('monitorStage').textContent='ОТПРАВКА НА СЕРВЕР';$('monitorMessage').textContent='Документы переданы, ожидаем запуск обработки…';$('status').textContent='Отправка на сервер…';
     const r=await fetch(window.location.origin+'/api/analyze',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
     const raw=await r.text();let j={};try{j=JSON.parse(raw)}catch(ignored){}
-    if(!r.ok||!j.success){
-      if(r.status===504)throw new Error('Сервер не дождался окончания обработки. Загляните в личный кабинет позже или повторите запрос.');
-      throw new Error(j.error||('Ошибка сервера (HTTP '+r.status+')'));
+    if(!r.ok||!j.success)throw new Error(j.error||('Ошибка сервера (HTTP '+r.status+')'));
+    let result=j;
+    if(j.job_id){result=await pollAnalysisJob(j.job_id)}
+    if(!result)throw new Error('Сервер не вернул результат обработки');
+    showResult(result);
+    $('status').textContent='Готово. Документов: '+(result.docs||[]).length;
+  }catch(e){
+    const message=e.message||'Ошибка обработки документа';
+    $('status').textContent='Ошибка: '+message;
+    if(!$('monitorBadge').classList.contains('error')){
+      $('monitorBadge').className='monitor-badge error';$('monitorBadge').textContent='Ошибка';
+      $('monitorStage').textContent='ОШИБКА';$('monitorMessage').textContent=message;
+      appendClientLog('error','ОШИБКА',message);
     }
-    $('resultPanel').classList.remove('hidden');
-    const summary=j.report_markdown||'';
-    const tblStart=summary.indexOf('| №'),tblEnd=summary.indexOf('## В.');
-    $('tab-table').innerHTML=mdTable(tblStart>=0?summary.slice(tblStart,tblEnd>0?tblEnd:undefined):summary);
-    $('tab-summary').textContent=summary;
-    $('tab-json').textContent=JSON.stringify(j.audit||j,null,2);
-    const activeTab=(document.querySelector('.tab.on')||{dataset:{tab:'table'}}).dataset.tab;
-    ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
-    $('status').textContent='Готово. Документов: '+(j.docs||[]).length;
-    historyId=Number.isInteger(j.history_id)?j.history_id:null;
-    document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=!historyId});
-  }catch(e){$('status').textContent='Ошибка: '+e.message}
-  finally{clearInterval(timer);$('run').disabled=false;}
+  }finally{clearInterval(timer);$('run').disabled=false}
 };
 async function downloadExport(format,button){
   if(!historyId)return;
@@ -435,6 +647,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, self._account_html(username).encode("utf-8"),
                        "text/html; charset=utf-8")
+        elif path.startswith("/api/analysis/"):
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            job_id = path[len("/api/analysis/"):]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", job_id):
+                self._json(404, {"success": False, "error": "Задача мониторинга не найдена"})
+                return
+            snapshot = jobs.snapshot(job_id, username)
+            if snapshot is None:
+                self._json(404, {"success": False,
+                                 "error": "Задача не найдена: возможно, сервер был перезапущен"})
+                return
+            self._json(200, {"success": True, "job": snapshot})
         elif path == "/api/history":
             username = self._current_user()
             if not username:
@@ -555,26 +782,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(payload, dict):
                 raise ValueError("Ожидается JSON-объект")
-            result = orchestrator.process(
-                files=payload.get("files") or [],
+            files = payload.get("files") or []
+            if payload.get("async") is True:
+                job_id = jobs.create(username)
+                worker = threading.Thread(
+                    target=_run_analysis_job, args=(job_id, username, payload),
+                    name="preop-analysis-" + job_id[:8], daemon=True,
+                )
+                worker.start()
+                self._json(202, {"success": True, "job_id": job_id,
+                                 "status": "queued", "poll_interval_ms": 500})
+                return
+            result = Orchestrator(settings).process(
+                files=files,
                 direction=payload.get("direction") or "",
                 operation=payload.get("operation") or "",
                 anesthesia=payload.get("anesthesia") or "",
                 surgery_date_str=payload.get("surgery_date") or "",
                 comorbidity_keys=payload.get("comorbidities") or [],
             )
-            history_id = None
-            try:
-                history_id = history_store.add_request(username, {
-                    "direction": payload.get("direction") or "",
-                    "operation": payload.get("operation") or "",
-                    "anesthesia": payload.get("anesthesia") or "",
-                    "surgery_date": payload.get("surgery_date") or "",
-                    "comorbidities": payload.get("comorbidities") or [],
-                    "files": payload.get("files") or [],
-                }, result)
-            except Exception:
-                logging.exception("history save error")
+            history_id = _persist_analysis_history(username, payload, result)
             response_payload = dict(result)
             if history_id is not None:
                 response_payload["history_id"] = history_id

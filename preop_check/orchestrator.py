@@ -15,7 +15,7 @@ from version import VERSION, install_check
 import logging
 import os
 from datetime import date, datetime
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 try:
     import fcntl
 except ImportError:  # Windows — блокировка каталога нужна только на Linux/VPS
@@ -39,23 +39,74 @@ class Orchestrator:
         self.parser = DocumentParser()
         self.reporter = ReportBuilder(settings.protocol_version)
         self.status_log: List[Dict] = []
+        self._progress: Optional[Callable[[dict], None]] = None
+        self._files_total = 1
 
     # ------------------------------------------------------------------
     def process(self, files: List[Dict], direction: str = "", operation: str = "",
                 anesthesia: str = "", surgery_date_str: str = "",
-                comorbidity_keys: Optional[List[str]] = None) -> Dict:
+                comorbidity_keys: Optional[List[str]] = None,
+                progress: Optional[Callable[[dict], None]] = None) -> Dict:
         self.status_log = []
+        self._progress = progress
+        self._files_total = max(1, len(files))
         comorbidity_keys = comorbidity_keys or []
+        self._emit_progress(1, "ПОСТАНОВКА ЗАДАЧИ",
+                            f"Задача принята: файлов {len(files)}")
 
         # 1. Прием файлов
         self._log("ЗАГРУЖЕНО", f"{len(files)} файлов")
+        self._emit_progress(2, "ЗАГРУЗКА ФАЙЛОВ",
+                            "Документы сохраняются во внутреннем хранилище")
         saved = self._save_files(files)
+        self._emit("documents", items=[{
+            "name": f["name"], "size": f["size"],
+            "kind": (os.path.splitext(f["name"])[1].lstrip(".").upper() or "ФАЙЛ"),
+            "status": "waiting", "stage": "Ожидает очереди",
+            "pages_done": 0, "pages_total": None,
+        } for f in saved])
 
         # 2. Извлечение текста
         extracted = {}
-        for f in saved:
-            doc = self.extractor.extract(f["name"], f["data"])
+        for index, f in enumerate(saved):
+            self._emit("document", index=index, status="processing",
+                       stage="Извлечение текста", pages_done=0,
+                       message=f"{f['name']}: старт обработки")
+            self._log("ИЗВЛЕЧЕНИЕ", f"[{index + 1}/{len(saved)}] {f['name']} — начало")
+            self._emit_progress(
+                3 + (index / self._files_total) * 70, "ИЗВЛЕЧЕНИЕ ТЕКСТА",
+                f"Файл {index + 1} из {len(saved)}: {f['name']}")
+            doc = self.extractor.extract(
+                f["name"], f["data"],
+                progress=lambda event, idx=index: self._on_extract_event(idx, event))
             extracted[f["name"]] = doc
+            sources = [page.source for page in doc.pages]
+            if doc.error:
+                source_label, status, level = "error", "error", "error"
+            elif doc.ocr_error:
+                source_label, status, level = "mixed", "warning", "warning"
+            elif sources and all(source == "text_layer" for source in sources):
+                source_label, status, level = "text_layer", "extracted", "success"
+            elif sources and all(source == "ocr" for source in sources):
+                source_label, status, level = "ocr", "extracted", "info"
+            elif sources:
+                source_label, status, level = "mixed", "extracted", "info"
+            else:
+                source_label, status, level = "empty", "warning", "warning"
+            chars = len(doc.full_text)
+            note = doc.error or doc.ocr_error or ""
+            self._emit("document", index=index, status=status, stage="Текст извлечён",
+                       message=(f"{f['name']}: страниц {len(doc.pages)}, символов {chars}"
+                                + (f"; {note}" if note else "")),
+                       pages_done=len(doc.pages), pages_total=len(doc.pages),
+                       chars=chars, source=source_label, warning=note or None)
+            self._log("ИЗВЛЕЧЕНО ТЕКСТА",
+                      f"[{index + 1}/{len(saved)}] {f['name']}: страниц {len(doc.pages)}, "
+                      f"{source_label}, символов {chars}" + (f"; {note}" if note else ""),
+                      level=level)
+            self._emit_progress(
+                3 + ((index + 1) / self._files_total) * 70, "ИЗВЛЕЧЕНИЕ ТЕКСТА",
+                f"Обработано файлов {index + 1} из {len(saved)}")
         self._log("ИЗВЛЕЧЕНО ТЕКСТА",
                   f"{sum(1 for d in extracted.values() if not d.error and not d.ocr_error)} без ошибок извлечения, "
                   f"{sum(1 for d in extracted.values() if d.error)} ошибок, "
@@ -71,8 +122,23 @@ class Orchestrator:
                     part.ocr_error = extracted_doc.ocr_error or extracted_doc.error
                 grouped[file_name] = parts
                 all_docs.extend(parts)
+            for index, (file_name, parts) in enumerate(grouped.items()):
+                ed = extracted.get(file_name)
+                findings = sum(len(part.findings) for part in parts)
+                if ed is not None and ed.error:
+                    status = "error"
+                elif ed is not None and ed.ocr_error:
+                    status = "warning"
+                else:
+                    status = "parsed"
+                self._emit("document", index=index, status=status, stage="Текст разобран",
+                           message=(f"{file_name}: частей {len(parts)}, "
+                                    f"показателей {findings}"),
+                           documents=len(parts), findings=findings)
             return all_docs, grouped
 
+        self._emit_progress(75, "РАЗБОР ДОКУМЕНТОВ",
+                            "Классификация бланков и разбор показателей")
         docs, docs_by_file = parse_all()
         auto_pages = sum(len(ed.rechecked_pages) for ed in extracted.values())
         if auto_pages:
@@ -99,12 +165,31 @@ class Orchestrator:
             if pages:
                 pages_to_recheck[file_name] = sorted(pages)
         changed_pages = []
-        for file_name, pages in pages_to_recheck.items():
+        file_index = {f["name"]: i for i, f in enumerate(saved)}
+        for step, (file_name, pages) in enumerate(pages_to_recheck.items(), start=1):
             ed = extracted.get(file_name)
             data = raw_by_name.get(file_name)
-            if ed is not None and data is not None and self.extractor.recheck_pages(ed, data, pages):
+            idx = file_index.get(file_name)
+            if idx is not None:
+                self._emit("document", index=idx, status="processing",
+                           stage="Повторная проверка OCR", pages_done=0,
+                           message=f"{file_name}: проверяем страницы {', '.join(map(str, pages))}")
+            self._log("ПЕРЕПРОВЕРКА OCR",
+                      f"[{step}/{len(pages_to_recheck)}] {file_name}: "
+                      f"страницы {', '.join(map(str, pages))} — RapidOCR и OCRmyPDF")
+            self._emit_progress(
+                76 + ((step - 1) / max(1, len(pages_to_recheck))) * 4,
+                "ПОВТОРНАЯ ПРОВЕРКА OCR",
+                f"{file_name}: дополнительная проверка страниц {', '.join(map(str, pages))}")
+            changed = self.extractor.recheck_pages(
+                ed, data, pages,
+                progress=(lambda event, file_idx=idx: self._on_extract_event(file_idx, event))
+                if idx is not None else None) if ed is not None and data is not None else False
+            if changed:
                 changed_pages.append(file_name)
         if changed_pages:
+            self._emit_progress(80, "ПОВТОРНЫЙ РАЗБОР",
+                                f"Перепроверено файлов: {len(changed_pages)}; обновляем структуру")
             docs, docs_by_file = parse_all()
             retried = sum(len(extracted[name].rechecked_pages) for name in changed_pages)
             self._log("ПЕРЕПРОВЕРЕНО OCR",
@@ -130,6 +215,8 @@ class Orchestrator:
                 validate_finding(f, self.settings.ocr_conf_threshold)
         self._log("ПРОВЕРЕНО РАСПОЗНАВАНИЕ",
                   f"показателей: {sum(len(d.findings) for d in docs)}")
+        self._emit_progress(83, "ПРОВЕРКА РАСПОЗНАВАНИЯ",
+                            f"Проверено показателей: {sum(len(d.findings) for d in docs)}")
 
         # 6. Возраст и дата операции
         surgery_date = self._parse_user_date(surgery_date_str)
@@ -143,6 +230,8 @@ class Orchestrator:
             card.age = card.age_direct
 
         # 6. Обезличивание (аналитическая зона)
+        self._emit_progress(85, "ПРОВЕРКА ИДЕНТИФИКАТОРОВ",
+                            "Поиск персональных идентификаторов в тексте")
         deid = Deidentifier(card.fio)
         deid_stats = {}
         for d in docs:
@@ -151,20 +240,44 @@ class Orchestrator:
         self._log("ПРОВЕРКА ИДЕНТИФИКАТОРОВ",
                   "Выполнен поиск идентификаторов; исходный текст остается в локальной зоне. "
                   "Автоматическое обезличивание не гарантируется")
+        self._emit_progress(87, "ПОДГОТОВКА К АНАЛИЗУ",
+                            "Обезличивание и подготовка данных завершены")
 
         # 7. Анализ по правилам
         comorb_titles = [COMORBIDITIES.get(k, k) for k in comorbidity_keys]
         rules = applicable_rules(direction, card.age, card.sex, comorbidity_keys)
+        self._emit_progress(89, "АНАЛИЗ ПО ПРАВИЛАМ",
+                            f"Применяется правил: {len(rules)}")
         analysis = analyze_case(docs, rules, surgery_date)
         self._log("ПРОАНАЛИЗИРОВАНО", f"правил применимо: {len(rules)}")
+        self._emit_progress(94, "АНАЛИЗ ЗАВЕРШЁН",
+                            f"Правил применено: {len(rules)}; формируется отчёт")
 
         # 8. Отчет
         files_meta = [{"name": f["name"], "size": f["size"], "sha256": f["sha256"]}
                       for f in saved]
+        self._emit_progress(96, "ФОРМИРОВАНИЕ ОТЧЁТА",
+                            "Сборка таблицы, сводки и журнала аудита")
         report_md = self.reporter.build_markdown(
             card, direction, operation, anesthesia, surgery_date,
             comorb_titles, analysis, files_meta,
             surgery_date_auto=surgery_date_auto)
+        for index, f in enumerate(saved):
+            ed = extracted.get(f["name"])
+            parts = docs_by_file.get(f["name"], [])
+            findings = sum(len(part.findings) for part in parts)
+            has_error = bool(ed and ed.error)
+            has_warning = bool(ed and ed.ocr_error)
+            self._emit("document", index=index,
+                       status="error" if has_error else "warning" if has_warning else "done",
+                       stage="Готово" if not (has_error or has_warning) else "Готово с замечаниями",
+                       message=(f"{f['name']}: частей {len(parts)}, показателей {findings}"
+                                + ("; требуется проверить извлечение" if has_error or has_warning else "")),
+                       documents=len(parts), findings=findings)
+        self._log("ОТЧЕТ ГОТОВ",
+                  f"Документов: {len(docs)}, правил: {len(rules)}", level="success")
+        self._emit_progress(99, "ОТЧЕТ ГОТОВ",
+                            "Результат сформирован, сохраняется в истории")
 
         # Итоговый ответ — только аналитическая зона (без ФИО)
         extraction_incomplete = any(ed.error or ed.ocr_error for ed in extracted.values())
@@ -228,6 +341,43 @@ class Orchestrator:
                 continue
         return None
 
-    def _log(self, stage: str, detail: str = ""):
+    def _emit(self, event_type: str, **data):
+        callback = self._progress
+        if callback is None:
+            return
+        try:
+            callback({"type": event_type, **data})
+        except Exception:
+            log.exception("Ошибка обработчика прогресса анализа")
+
+    def _emit_progress(self, percent: float, stage: str, message: str = ""):
+        self._emit("progress", percent=round(float(percent), 2), stage=stage,
+                   message=message or stage)
+
+    def _on_extract_event(self, index: Optional[int], event: Dict):
+        if index is None or not isinstance(event, dict):
+            return
+        if event.get("type") == "log":
+            self._emit("log", level=event.get("level", "info"),
+                       stage=event.get("stage", "ИЗВЛЕЧЕНИЕ"),
+                       message=event.get("message", ""))
+            return
+        if event.get("type") != "activity":
+            return
+        try:
+            done = max(0, int(event.get("done", 0)))
+            total = max(1, int(event.get("total", 1)))
+        except (TypeError, ValueError):
+            return
+        done = min(done, total)
+        message = str(event.get("message") or "")
+        stage = str(event.get("stage") or "Извлечение текста")
+        self._emit("document", index=index, status="processing", stage=stage,
+                   message=message, pages_done=done, pages_total=total)
+        percent = 3 + ((index + done / total) / self._files_total) * 70
+        self._emit_progress(percent, stage, message)
+
+    def _log(self, stage: str, detail: str = "", level: str = "info"):
         self.status_log.append({"stage": stage, "detail": detail,
                                "time": datetime.now().isoformat(timespec="seconds")})
+        self._emit("log", level=level, stage=stage, message=detail or stage)

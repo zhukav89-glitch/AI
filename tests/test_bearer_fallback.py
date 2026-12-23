@@ -4,6 +4,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -24,11 +25,18 @@ class BearerFallbackTests(unittest.TestCase):
         self.users_path = pathlib.Path(self.tmp.name) / "users.json"
         password = "Bearer-Fallback-Password-2026!"
         self.password = password
-        self.users_path.write_text(json.dumps({"users": {"tester": {
-            "display_name": "Тестовый Пользователь",
-            "role": "user",
-            "password_hash": auth.hash_password(password),
-        }}}), encoding="utf-8")
+        self.users_path.write_text(json.dumps({"users": {
+            "tester": {
+                "display_name": "Тестовый Пользователь",
+                "role": "user",
+                "password_hash": auth.hash_password(password),
+            },
+            "observer": {
+                "display_name": "Наблюдатель",
+                "role": "user",
+                "password_hash": auth.hash_password(password),
+            },
+        }}), encoding="utf-8")
         self.env = mock.patch.dict(os.environ, {
             "PREOP_SECRET_KEY": "bearer-test-secret-" + "z" * 40,
             "PREOP_USERS_FILE": str(self.users_path),
@@ -120,6 +128,54 @@ class BearerFallbackTests(unittest.TestCase):
         self.assertIsNotNone(auth.verify_session(new_token))
         status, body, _ = self._request("/", headers={"Authorization": "Bearer " + new_token})
         self.assertIn('id="logout"', body.decode("utf-8"))
+
+    def test_async_analysis_returns_job_and_progress_is_owner_only(self):
+        data, _ = self._login()
+        token = data["token"]
+        headers = {"Authorization": "Bearer " + token}
+
+        def fake_worker(job_id, username, payload):
+            server.jobs.start(job_id)
+            server.jobs.set_documents(job_id, [{"name": "scan.pdf", "size": 123, "kind": "PDF"}])
+            server.jobs.emit(job_id, {"type": "progress", "percent": 42, "stage": "OCR",
+                                      "message": "Обработка страницы"})
+            server.jobs.emit(job_id, {"type": "document", "index": 0, "status": "done",
+                                      "pages_done": 1, "pages_total": 1})
+            server.jobs.emit(job_id, {"type": "log", "level": "success", "stage": "ГОТОВО",
+                                      "message": "Результат готов"})
+            server.jobs.finish(job_id, {"success": True, "report_markdown": "# ok", "docs": []})
+
+        with mock.patch.object(server, "_run_analysis_job", side_effect=fake_worker):
+            status, body, _ = self._request("/api/analyze", {
+                "async": True, "files": [], "surgery_date": "2026-12-22",
+            }, headers=headers)
+        self.assertEqual(status, 202, body[:300])
+        job_id = json.loads(body)["job_id"]
+        job = None
+        for _ in range(30):
+            status, body, _ = self._request("/api/analysis/" + job_id, headers=headers)
+            self.assertEqual(status, 200)
+            job = json.loads(body)["job"]
+            if job["status"] == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["percent"], 100.0)
+        self.assertEqual(job["documents"][0]["name"], "scan.pdf")
+        self.assertEqual(job["documents"][0]["status"], "done")
+        self.assertEqual(job["result"]["report_markdown"], "# ok")
+        self.assertTrue(any(entry["message"] == "Результат готов" for entry in job["logs"]))
+        self.assertEqual(job["logs"][-1]["stage"], "ГОТОВО")
+        status, body, _ = self._request("/api/analysis/" + job_id, headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["job"]["status"], "done")
+        # Чужое задание не раскрывается другому пользователю.
+        status, body, _ = self._request("/api/login", {"username": "observer",
+                                                      "password": self.password})
+        other_token = json.loads(body)["token"]
+        status, _, _ = self._request("/api/analysis/" + job_id,
+                                     headers={"Authorization": "Bearer " + other_token})
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

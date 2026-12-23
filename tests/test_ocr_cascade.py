@@ -92,7 +92,7 @@ class OcrCascadeTests(unittest.TestCase):
         orch = Orchestrator(settings)
         with mock.patch.object(orch, "_save_files", return_value=saved), \
                 mock.patch.object(orch.extractor, "extract", return_value=ed):
-            def repair(extracted_doc, data, pages):
+            def repair(extracted_doc, data, pages, **kwargs):
                 self.assertEqual(pages, [1])
                 extracted_doc.pages[0].alt_text = GOOD
                 extracted_doc.rechecked_pages.append(1)
