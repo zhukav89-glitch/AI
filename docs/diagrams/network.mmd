@@ -1,0 +1,39 @@
+flowchart LR
+    subgraph CLIENT["Рабочее место сотрудника"]
+        BROWSER["Браузер<br/>Chrome · Яндекс · Safari"]
+    end
+
+    subgraph PUBLIC["Публичный интернет"]
+        WP["WordPress<br/>gurupm.ru/preop-audit/<br/>HTML-виджет"]
+        DNS["DNS<br/>gurupm.ru → WordPress<br/>89-108-113-189.sslip.io → 89.108.113.189"]
+    end
+
+    GH["GitHub Actions<br/>Deploy to Reg.ru VPS"]
+    ADMIN["Администратор<br/>SSH-клиент"]
+
+    subgraph VPS["VPS 89.108.113.189 · KVM"]
+        NAT["NAT<br/>89.108.113.189 → ens3 192.168.0.251"]
+        NGINX["nginx<br/>TCP :80 → редирект на HTTPS<br/>TCP :443 · TLS termination"]
+        APP["preop-check.service<br/>HTTP 127.0.0.1:8080<br/>только loopback"]
+        SSHD["sshd<br/>TCP :22 · только ключ"]
+        DEPLOY["deploy.sh / systemd"]
+    end
+
+    OUT["Внешние API · LLM · облачный OCR<br/>не используются"]
+
+    BROWSER -- "HTTPS :443<br/>HTML WordPress" --> WP
+    WP -. "iframe src=https://89-108-113-189.sslip.io/" .-> BROWSER
+    BROWSER -- "HTTPS :443<br/>UI · API · polling" --> NAT
+    NAT --> NGINX
+    NGINX -- "HTTP loopback<br/>127.0.0.1:8080" --> APP
+    GH -- "SSH :22 · deploy key" --> SSHD
+    ADMIN -- "SSH :22 · ключ" --> SSHD
+    SSHD -. "systemctl / deploy.sh" .-> DEPLOY
+    DEPLOY -. "перезапуск" .-> APP
+    APP -.-|"исходящие сетевые вызовы отсутствуют"| OUT
+    DNS -. "разрешение имён" .-> BROWSER
+
+    classDef edge fill:#fff7ed,stroke:#c2410c,color:#7c2d12;
+    classDef app fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b;
+    class NGINX,SSHD,APP app;
+    class OUT edge;

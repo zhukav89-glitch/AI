@@ -1,0 +1,59 @@
+flowchart TB
+    subgraph WPZONE["Внешняя веб-страница"]
+        USER["Сотрудник<br/>браузер"]
+        WP["WordPress<br/>gurupm.ru/preop-audit/<br/>HTML-виджет"]
+        USER -- "HTTPS :443" --> WP
+        WP -. "iframe src = https://89-108-113-189.sslip.io/" .-> USER
+    end
+
+    GH["GitHub Actions<br/>Deploy to Reg.ru VPS"]
+
+    subgraph HOST["VPS 89.108.113.189 · KVM · Ubuntu 26.04 · 1 vCPU / 955 МиБ RAM"]
+        NGINX["nginx<br/>TLS :443 · HTTP :80 → HTTPS"]
+        DEPLOY["deploy.sh + systemd"]
+
+        subgraph SVC["preop-check.service · пользователь preop"]
+            HTTP["server.py<br/>HTTP API · сессии · маршруты"]
+            UI["web_pages.py + HTML/CSS/JS<br/>вход · регистрация · кабинет · монитор"]
+            JOBS["monitoring.py<br/>JobRegistry: задания, прогресс, журнал"]
+            ORCH["orchestrator.py<br/>последовательный конвейер"]
+            EXT["text_extractor.py<br/>PyMuPDF · Tesseract<br/>RapidOCR · OCRmyPDF"]
+            CORE["parser.py · validator.py · deid.py<br/>analyzer.py · rules.py · doc_summary.py"]
+            REPORT["report.py · exporters.py<br/>Markdown · PDF · CSV · XLS · DOCX"]
+        end
+
+        subgraph DATA["Локальные данные: /var/lib/preop-check · 0700"]
+            FILES[("storage/ + .ocr-cache/<br/>оригиналы и кэш текста")]
+            HIST[("history/history.sqlite3<br/>запросы и отчёты")]
+            USERS[("auth/users.json<br/>логины и хеши паролей")]
+        end
+
+        CONFIG["/etc/preop-check/auth.env<br/>HMAC-ключ сессий"]
+        TIMER["preop-prune-uploads.timer<br/>ежедневно 23:00 МСК"]
+    end
+
+    USER -- "HTTPS :443<br/>UI · JSON API · polling 500 мс" --> NGINX
+    GH -- "push main → SSH :22" --> DEPLOY
+    DEPLOY -. "systemctl restart" .-> SVC
+    NGINX -- "HTTP 127.0.0.1:8080" --> HTTP
+    HTTP --> UI
+    HTTP --> JOBS
+    HTTP -- "регистрация · вход · смена пароля" --> USERS
+    HTTP -- "история · просмотр · экспорт" --> HIST
+    HTTP -. "проверка сессии" .-> CONFIG
+    JOBS -- "отдельный поток на задание" --> ORCH
+    ORCH --> EXT
+    EXT -- "текст страниц и альтернативные чтения" --> ORCH
+    ORCH --> CORE
+    CORE -- "находки · сроки · отклонения" --> ORCH
+    ORCH --> REPORT
+    ORCH -- "оригиналы, кэш OCR" --> FILES
+    REPORT -- "готовый отчёт" --> HIST
+    TIMER -. "удаляет исходники и .ocr-cache" .-> FILES
+
+    classDef data fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e;
+    classDef service fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b;
+    classDef external fill:#fff7ed,stroke:#c2410c,color:#7c2d12;
+    class FILES,HIST,USERS,CONFIG data;
+    class HTTP,UI,JOBS,ORCH,EXT,CORE,REPORT service;
+    class WP,GH external;

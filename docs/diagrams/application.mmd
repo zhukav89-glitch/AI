@@ -1,0 +1,45 @@
+sequenceDiagram
+    autonumber
+    actor U as Пользователь
+    participant B as Браузер / iframe
+    participant A as server.py<br/>HTTP + авторизация
+    participant J as JobRegistry<br/>фоновый worker
+    participant O as Orchestrator
+    participant X as TextExtractor
+    participant C as Parser · Validator · Analyzer
+    participant H as SQLite history
+
+    U->>B: открывает gurupm.ru/preop-audit/
+    B->>A: GET /
+    alt Сессии нет
+        A-->>B: форма входа / регистрации
+        U->>B: логин и пароль
+        B->>A: POST /api/login или /api/register
+        A-->>B: preop_session cookie + Bearer token
+    else Сессия есть
+        A-->>B: главная страница приложения
+    end
+    U->>B: PDF / JPG / PNG + направление, дата операции
+    B->>A: POST /api/analyze (async=true)
+    A->>J: создать задание
+    A-->>B: 202 Accepted + job_id
+    J->>O: process(progress callback)
+    O->>X: извлечь текст файла
+    X-->>O: ExtractedDoc: страницы и чтения OCR
+    O->>C: разбор · валидация · правила приказа
+    C-->>O: документы · находки · отклонения
+    O->>J: события log / progress / document
+    loop Пока задание выполняется, каждые 500 мс
+        B->>A: GET /api/analysis/{job_id}
+        A-->>B: status · percent · documents · logs
+        B->>B: обновить онлайн-монитор
+    end
+    O->>J: result: отчёт и audit_log
+    J->>H: сохранить запрос, исходные метаданные и результат
+    J-->>A: status=done + history_id
+    A-->>B: снимок задания с результатом
+    B-->>U: таблица · текст отчёта · экспорт PDF/CSV/XLS/DOCX
+    U->>B: экспорт или личный кабинет
+    B->>A: GET /api/history/{id}/export/{format}
+    A->>H: прочитать результат пользователя
+    A-->>B: файл или данные истории
