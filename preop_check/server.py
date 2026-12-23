@@ -335,6 +335,8 @@ function renderMonitor(job){
   else if(status==='done'){label='Готово';if(((job.result||{}).status||'').includes('НЕПОЛНОЕ')){badgeClass='warning';label='Готово с замечаниями'}}
   else if(status==='error'){label='Ошибка'}
   $('monitorBadge').className='monitor-badge '+badgeClass;$('monitorBadge').textContent=label;
+  if(status==='running')$('status').textContent='Идёт обработка документов — подробности в онлайн-мониторе ниже.';
+  else if(status==='queued')$('status').textContent='Задача в очереди…';
   if(job.elapsed_seconds!=null){monitorStartedAt=Date.now()-Math.max(0,Number(job.elapsed_seconds)||0)*1000;$('monitorElapsed').textContent=durationText(job.elapsed_seconds)}
   const docs=job.documents||[];$('monitorCount').textContent=docs.length?('файлов: '+docs.length):'';
   renderMonitorDocs(docs);renderMonitorLogs(job.logs||[]);
