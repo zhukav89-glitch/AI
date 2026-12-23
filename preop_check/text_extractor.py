@@ -8,12 +8,14 @@ RapidOCR и OCRmyPDF как дополнительные/резервные чт
 к источнику (страница + смещение в тексте).
 """
 import logging
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
 log = logging.getLogger("preop.text")
@@ -56,6 +58,7 @@ class ExtractedDoc:
     ocr_error: Optional[str] = None   # причина сбоя OCR (если был attempted и не удался)
     rechecked_pages: List[int] = field(default_factory=list)
     secondary_changed_pages: List[int] = field(default_factory=list)
+    cache_hit: bool = False
 
     @property
     def full_text(self) -> str:
@@ -82,12 +85,26 @@ class TextExtractor:
     OCR_TIMEOUT = 180           # секунд на одно чтение страницы
     RAPIDOCR_TIMEOUT = 300      # секунд на одну страницу RapidOCR
     OCRMYPDF_TIMEOUT = 900      # общий предохранитель для резервного прохода OCRmyPDF
+    CACHE_FORMAT = 1
+    LOW_RENDER_SCALE = 2.5       # первый проход ~180 dpi; слабая страница -> 216 dpi
+    HIGH_RENDER_SCALE = 3.0
+    ESCALATE_BELOW = 80          # ниже этой уверенности первый проход повторяется в 216 dpi
+    HIGH_CONFIDENCE = 86         # уверенный первичный текст: хватит одного второго чтения
+    HIGH_CONF_CYR = 25
 
     def __init__(self, settings=None):
         self.settings = settings
         self._last_ocr_error = None
         self._progress: Optional[Callable[[dict], None]] = None
         self._current_name = ""
+        # Один поток Tesseract: на одноядерном VPS OpenMP-потоки только тратят
+        # время на переключения контекста. OCR-качество от числа потоков не зависит.
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        self._cache_dir = str(getattr(settings, "ocr_cache_dir", "") or "") if settings else ""
+        self._osd_rotation = 0
+        self._osd_valid = False
+        self._min_accept_confidence: Optional[float] = None
         if pytesseract and settings and settings.tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
 
@@ -105,25 +122,125 @@ class TextExtractor:
         self._emit("activity", stage=stage, done=max(0, int(done)),
                    total=max(1, int(total)), **data)
 
+    def _cache_key(self, data: bytes) -> Optional[str]:
+        if not self._cache_dir or not data:
+            return None
+        from version import VERSION
+        lang = self.settings.ocr_lang if self.settings else "rus+eng"
+        digest = hashlib.sha256()
+        digest.update(b"preop-ocr-cache\0")
+        digest.update(str(VERSION).encode("ascii", "ignore"))
+        digest.update(b"\0")
+        digest.update(lang.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        return digest.hexdigest()
+
+    def _cache_load(self, key: str, name: str) -> Optional[ExtractedDoc]:
+        path = os.path.join(self._cache_dir, key + ".json")
+        try:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if payload.get("format") != self.CACHE_FORMAT:
+                return None
+            state = payload.get("doc") or {}
+            pages = []
+            for item in state.get("pages") or []:
+                pages.append(PageText(
+                    page=int(item.get("page", len(pages) + 1)),
+                    text=str(item.get("text") or ""),
+                    source=str(item.get("source") or "none"),
+                    confidence=item.get("confidence"),
+                    alt_text=item.get("alt_text"),
+                    skew=item.get("skew"),
+                    table_text=item.get("table_text"),
+                    alt2_text=item.get("alt2_text"),
+                ))
+            if not pages:
+                return None
+            doc = ExtractedDoc(
+                name=name, pages=pages, error=state.get("error"),
+                ocr_error=state.get("ocr_error"),
+                rechecked_pages=list(state.get("rechecked_pages") or []),
+                secondary_changed_pages=list(state.get("secondary_changed_pages") or []),
+            )
+            doc.cache_hit = True
+            return doc
+        except Exception as exc:
+            log.warning("OCR-кэш повреждён или не прочитан: %s", type(exc).__name__)
+            return None
+
+    def _cache_store(self, key: Optional[str], doc: ExtractedDoc) -> None:
+        if not key or doc.error or doc.ocr_error or not doc.pages:
+            return
+        path = os.path.join(self._cache_dir, key + ".json")
+        tmp_path = None
+        try:
+            os.makedirs(self._cache_dir, mode=0o700, exist_ok=True)
+            state = asdict(doc)
+            state.pop("name", None)
+            state.pop("cache_hit", None)
+            payload = {"format": self.CACHE_FORMAT, "doc": state}
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=self._cache_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception as exc:
+            log.warning("OCR-кэш не сохранён: %s", type(exc).__name__)
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def save_cache(self, doc: ExtractedDoc, data: bytes) -> None:
+        """Обновляет кэш после повторной проверки слабых страниц."""
+        if not self._cache_dir:
+            return
+        self._cache_store(self._cache_key(data), doc)
+
     def extract(self, name: str, data: bytes,
                 progress: Optional[Callable[[dict], None]] = None) -> ExtractedDoc:
         previous = self._progress
         previous_name = self._current_name
+        previous_rotation, previous_valid = self._osd_rotation, self._osd_valid
+        previous_gate = self._min_accept_confidence
         self._progress = progress
         self._current_name = name
+        self._osd_rotation = 0
+        self._osd_valid = False
+        self._min_accept_confidence = None
         low = name.lower()
         try:
+            cache_key = self._cache_key(data)
+            cached = self._cache_load(cache_key, name) if cache_key else None
+            if cached is not None:
+                self._emit("log", level="success", stage="КЭШ OCR",
+                           message=f"{name}: текст уже распознан ранее — взят из локального кэша, страниц {len(cached.pages)}")
+                self._activity("Кэш OCR", len(cached.pages), len(cached.pages),
+                               message=f"{name}: извлечено из кэша без повторного OCR")
+                return cached
             if data[:4] == b"%PDF" and pymupdf:
-                return self._from_pdf(name, data)
-            if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
-                return self._from_image(name, data)
-            return ExtractedDoc(name=name, error="Неподдерживаемый формат файла")
+                result = self._from_pdf(name, data)
+            elif data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
+                result = self._from_image(name, data)
+            else:
+                result = ExtractedDoc(name=name, error="Неподдерживаемый формат файла")
+            if cache_key and not result.error and not result.ocr_error:
+                self._cache_store(cache_key, result)
+            return result
         except Exception as e:
             log.error("Ошибка извлечения %s: %s", name, e)
             return ExtractedDoc(name=name, error=str(e))
         finally:
             self._progress = previous
             self._current_name = previous_name
+            self._osd_rotation, self._osd_valid = previous_rotation, previous_valid
+            self._min_accept_confidence = previous_gate
 
     # ---------- PDF: сначала текстовый слой, OCR только при необходимости ----------
     def _from_pdf(self, name: str, data: bytes) -> ExtractedDoc:
@@ -150,10 +267,30 @@ class TextExtractor:
             # нет слоя (скан) -> рендерим в картинку и распознаем
             self._activity("OCR Tesseract", i, max_pages, current_page=i + 1,
                            message=f"{name}: стр. {i + 1}/{max_pages} — OCR Tesseract")
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(3, 3))
+            # Первый проход — ~180 dpi и сразу grayscale: меньше пикселей и
+            # памяти. Если уверенность ниже порога, страница перечитывается
+            # в 216 dpi; качество для сложных/мелких сканов не теряем.
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(self.LOW_RENDER_SCALE, self.LOW_RENDER_SCALE),
+                                  colorspace=pymupdf.csGRAY)
             img_bytes = pix.tobytes("png")
-            pt = self._image_to_page(i + 1, img_bytes)
+            self._min_accept_confidence = self.ESCALATE_BELOW
+            try:
+                pt = self._image_to_page(i + 1, img_bytes)
+            finally:
+                self._min_accept_confidence = None
             del pix, img_bytes
+            if pt is None or (pt.confidence or 0) < self.ESCALATE_BELOW:
+                low_conf = f"{(pt.confidence or 0):.0f}%" if pt is not None else "нет текста"
+                self._emit("log", level="info", stage="OCR TESSERACT",
+                           message=(f"{name}: стр. {i + 1}/{max_pages} — первый проход 180 dpi: "
+                                    f"{low_conf}, перечитываю в 216 dpi"))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(self.HIGH_RENDER_SCALE, self.HIGH_RENDER_SCALE),
+                                      colorspace=pymupdf.csGRAY)
+                img_bytes = pix.tobytes("png")
+                high = self._image_to_page(i + 1, img_bytes)
+                del pix, img_bytes
+                if high is not None and (pt is None or (high.confidence or 0) >= (pt.confidence or 0)):
+                    pt = high
             if pt:
                 doc.pages.append(pt)
                 conf = (f", уверенность {pt.confidence:.0f}%" if pt.confidence is not None else "")
@@ -168,6 +305,9 @@ class TextExtractor:
                            message=f"{name}: стр. {i + 1}/{max_pages} — текст не получен")
             self._activity("OCR Tesseract", i + 1, max_pages, current_page=i + 1,
                            message=f"{name}: стр. {i + 1}/{max_pages} — первичный OCR завершён")
+            # Не держим освобождённые Pillow/PyMuPDF-арены до конца файла:
+            # на 1 ГБ RAM это запас для RapidOCR/OCRmyPDF и меньше свопа.
+            self._release_unused_memory()
         poor_pages = [i for i, page in enumerate(doc.pages)
                       if page.source == "none" or
                       (page.source == "ocr" and self._is_poor(page))]
@@ -574,6 +714,11 @@ class TextExtractor:
             clean = remove_table_lines(gray)
             # Основное чтение: страница без линий таблицы, режим psm 6 (таблицы бланков)
             best = self._ocr_pil(clean, page_num, psm=6)
+            if (self._min_accept_confidence is not None
+                    and (best is None or (best.confidence or 0) < self._min_accept_confidence)):
+                # Первый, более быстрый проход 180 dpi: не тратим на него
+                # повороты/дополнительные чтения, а сразу перечитываем в 216 dpi.
+                return best
             # Слабый результат — пробуем повороты (запасной путь, если OSD не справился)
             if self._is_poor(best):
                 for angle in (90, 180, 270):
@@ -594,6 +739,37 @@ class TextExtractor:
             if best is not None:
                 best.skew = getattr(gray, "_skew", None)
                 lang = self.settings.ocr_lang if self.settings else "rus+eng"
+                primary_conf = best.confidence or 0
+                confident = (primary_conf >= self.HIGH_CONFIDENCE
+                             and self._cyr_count(best.text or "") >= self.HIGH_CONF_CYR
+                             and len((best.text or "").strip()) >= 80)
+                if confident:
+                    # Уверенный первичный текст уже содержит основной сигнал.
+                    # Для бланка пробуем таблицу как второе независимое чтение;
+                    # если таблицы нет — одно чтение без удаления линий.
+                    # Третий/четвёртый полные проходы оставляем только слабым
+                    # страницам: именно они дают основной выигрыш по времени.
+                    table_text = None
+                    try:
+                        timg = table_rows_image(gray)
+                        if timg is not None:
+                            table_text = pytesseract.image_to_string(
+                                timg, lang=lang, config="--psm 6", timeout=self.OCR_TIMEOUT)
+                            best.table_text = table_text
+                    except Exception as e:
+                        log.warning("Чтение таблицы по ячейкам не выполнено: %s", e)
+                    table_good = (self._secondary_text_ok(table_text or "")
+                                  and len((table_text or "").strip()) >= 0.5 * len(best.text.strip()))
+                    if not table_good:
+                        plain = self._ocr_pil(gray, page_num, psm=6)
+                        if plain is not None and plain.text.strip():
+                            if (plain.confidence or 0) > (best.confidence or 0) + 2:
+                                table_text_keep = getattr(best, "table_text", None)
+                                plain.skew = best.skew
+                                best, plain = plain, best
+                                best.table_text = table_text_keep
+                            best.alt_text = plain.text
+                    return best
                 # Чтение без удаления линий. На чистых сканах (например, бланки
                 # «Инвитро» с линиями под каждой строкой) стирание линий задевает
                 # цифры: «5.2» -> «65.2», «138» -> «BB». Основным становится
@@ -630,8 +806,17 @@ class TextExtractor:
     def _auto_orient(self, image):
         """Разворот по данным OSD (Tesseract сам определяет угол скана)."""
         try:
-            osd = pytesseract.image_to_osd(image, output_type=pytesseract.Output.DICT, timeout=15)
-            rot = int(osd.get("rotate") or 0)
+            # Пакет сканов обычно имеет одну ориентацию. OSD для каждой страницы
+            # — отдельный запуск Tesseract; повторяем его только если первый
+            # результат не получен. Страницу с другой ориентацией поймает
+            # существующий перебор поворотов для слабого чтения.
+            if self._osd_valid:
+                rot = self._osd_rotation
+            else:
+                osd = pytesseract.image_to_osd(image, output_type=pytesseract.Output.DICT, timeout=15)
+                rot = int(osd.get("rotate") or 0)
+                self._osd_rotation = rot
+                self._osd_valid = True
             if rot:
                 # OSD дает градусы ПО часовой, PIL крутит ПРОТИВ часовой
                 return image.rotate(-rot, expand=True)

@@ -96,15 +96,16 @@ class Orchestrator:
                 source_label, status, level = "empty", "warning", "warning"
             chars = len(doc.full_text)
             note = doc.error or doc.ocr_error or ""
+            cache_note = " [из локального кэша OCR]" if getattr(doc, "cache_hit", False) else ""
             self._emit("document", index=index, status=status, stage="Текст извлечён",
                        message=(f"{f['name']}: страниц {len(doc.pages)}, символов {chars}"
-                                + (f"; {note}" if note else "")),
+                                + cache_note + (f"; {note}" if note else "")),
                        pages_done=len(doc.pages), pages_total=len(doc.pages),
                        current_page=None, activity_done=None, activity_total=None,
                        chars=chars, source=source_label, warning=note or None)
             self._log("ИЗВЛЕЧЕНО ТЕКСТА",
                       f"[{index + 1}/{len(saved)}] {f['name']}: страниц {len(doc.pages)}, "
-                      f"{source_label}, символов {chars}" + (f"; {note}" if note else ""),
+                      f"{source_label}, символов {chars}{cache_note}" + (f"; {note}" if note else ""),
                       level=level)
             self._emit_progress(
                 3 + ((index + 1) / self._files_total) * 70, "ИЗВЛЕЧЕНИЕ ТЕКСТА",
@@ -190,6 +191,11 @@ class Orchestrator:
                 if idx is not None else None) if ed is not None and data is not None else False
             if changed:
                 changed_pages.append(file_name)
+                if ed is not None and data is not None:
+                    try:
+                        self.extractor.save_cache(ed, data)
+                    except Exception:
+                        log.exception("Не удалось обновить OCR-кэш после перепроверки")
         if changed_pages:
             self._emit_progress(80, "ПОВТОРНЫЙ РАЗБОР",
                                 f"Перепроверено файлов: {len(changed_pages)}; обновляем структуру")

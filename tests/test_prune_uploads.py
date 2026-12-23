@@ -60,6 +60,26 @@ class PruneUploadsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("not found", result.stdout)
 
+    def test_cleanup_removes_ocr_cache_with_originals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cache = root / ".ocr-cache"
+            cache.mkdir()
+            cached = cache / ("a" * 64 + ".json")
+            cached.write_text('{"doc":"synthetic"}', encoding="utf-8")
+            temp = cache / ".tmp-leftover"
+            temp.write_text("partial", encoding="utf-8")
+            dry = self._run(root, "--dry-run")
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("cache_files=2", dry.stdout)
+            self.assertTrue(cached.exists())
+            result = self._run(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cache_files=2", result.stdout)
+            self.assertFalse(cached.exists())
+            self.assertFalse(temp.exists())
+            self.assertTrue(cache.is_dir())
+
     def test_orchestrator_saves_upload_and_lock_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             orch = Orchestrator(Settings(storage_dir=tmp))

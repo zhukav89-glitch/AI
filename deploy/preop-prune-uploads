@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """Ежедневное удаление загруженных исходных файлов PreOpControl.
 
-Удаляет только каталоги загрузок с именем YYYYMMDD_HHMMSS внутри storage.
+Удаляет только каталоги загрузок с именем YYYYMMDD_HHMMSS внутри storage,
+а также локальный OCR-кэш .ocr-cache (он содержит производный текст с ПДн).
 Отчёты и история в /var/lib/preop-check/history не затрагиваются.
 """
 import argparse
@@ -20,6 +21,7 @@ except ImportError:  # Windows: блокировка недоступна, на 
 DEFAULT_STORAGE = "/var/lib/preop-check/storage"
 LOCK_NAME = ".preop-storage.lock"
 UPLOAD_DIR_RX = re.compile(r"^\d{8}_\d{6}$")
+CACHE_DIR_NAME = ".ocr-cache"
 
 
 def directory_stats(path):
@@ -45,6 +47,7 @@ def prune(storage, dry_run=False):
         return 0
     lock_path = os.path.join(storage, LOCK_NAME)
     removed_dirs = removed_files = removed_bytes = failed = 0
+    removed_cache_files = removed_cache_bytes = 0
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(lock_fd, "r+b") as lock:
         if fcntl is not None:
@@ -73,13 +76,34 @@ def prune(storage, dry_run=False):
                 except OSError as exc:
                     failed += 1
                     print("ERROR removing %s: %s" % (path, exc), file=sys.stderr)
+            cache_dir = os.path.join(storage, CACHE_DIR_NAME)
+            if os.path.isdir(cache_dir) and not os.path.islink(cache_dir):
+                for name in sorted(os.listdir(cache_dir)):
+                    path = os.path.join(cache_dir, name)
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    try:
+                        size = os.lstat(path).st_size
+                        if dry_run:
+                            print("would remove OCR cache %s (%d bytes)" % (path, size))
+                        else:
+                            os.unlink(path)
+                        removed_cache_files += 1
+                        removed_cache_bytes += size
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        failed += 1
+                        print("ERROR removing OCR cache %s: %s" % (path, exc), file=sys.stderr)
         finally:
             if fcntl is not None:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    print("[%s] preop-prune-uploads: storage=%s %s removed_dirs=%d files=%d bytes=%d failed=%d" % (
+    print("[%s] preop-prune-uploads: storage=%s %s removed_dirs=%d files=%d bytes=%d "
+          "cache_files=%d cache_bytes=%d failed=%d" % (
         stamp, storage, "dry-run" if dry_run else "done",
-        removed_dirs, removed_files, removed_bytes, failed))
+        removed_dirs, removed_files, removed_bytes,
+        removed_cache_files, removed_cache_bytes, failed))
     return 1 if failed else 0
 
 

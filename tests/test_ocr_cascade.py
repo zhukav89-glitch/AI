@@ -75,7 +75,10 @@ class OcrCascadeTests(unittest.TestCase):
                 mock.patch.object(TextExtractor, "_recheck_pdf_pages", side_effect=fake_secondary):
             ex._from_pdf("scan.pdf", data)
         self.assertEqual(order[0], "tesseract")
-        self.assertEqual(order[1], ("secondary", [0]))
+        # Слабая страница после быстрого 180 dpi перечитывается в 216 dpi.
+        self.assertEqual(order[:2], ["tesseract", "tesseract"])
+        self.assertEqual(order[-1], ("secondary", [0]))
+        self.assertEqual(order.count("tesseract"), 2)
 
     def test_recheck_is_not_repeated(self):
         ex = TextExtractor(Settings())

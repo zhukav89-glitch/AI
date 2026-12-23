@@ -45,6 +45,7 @@ fi
 
 install -d -m 0755 -o root -g root "$DATA_DIR"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage"
+install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage/.ocr-cache"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/history"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/auth"
 chown root:"$APP_GROUP" "$DATA_DIR/auth/users.json"

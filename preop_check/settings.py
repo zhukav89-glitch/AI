@@ -37,6 +37,7 @@ class Settings:
     protocol_version: str = "Приказ №41-ОД, ред. 1.0"
     host: str = "127.0.0.1"               # доступ только изнутри сети
     port: int = 8080
+    ocr_cache_dir: str = ""              # локальный кэш извлечённого текста; пусто = выключен
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -60,6 +61,7 @@ class Settings:
             protocol_version=os.getenv("PROTOCOL_VERSION", "Приказ №41-ОД, ред. 1.0"),
             host=os.getenv("HOST", "127.0.0.1"),
             port=int(os.getenv("PORT", "8080")),
+            ocr_cache_dir=os.getenv("PREOP_OCR_CACHE_DIR", ""),
         )
 
     def max_file_size_bytes(self) -> int:
