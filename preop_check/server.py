@@ -120,6 +120,7 @@ pre{white-space:pre-wrap;font-family:inherit}
 </div>
 </div></body>
 <script>
+(() => {
 let files=[];let comorbs=new Set();let historyId=null;
 // Резервная авторизация для браузеров, блокирующих сторонние cookie в iframe.
 let authToken=window.__preopAuthToken||'';
@@ -211,6 +212,7 @@ async function downloadExport(format,button){
 document.querySelectorAll('.export-btn').forEach(btn=>{btn.onclick=()=>downloadExport(btn.dataset.exportFormat,btn)});
 $('accountLink').onclick=async(e)=>{e.preventDefault();if(!(await openAuthenticatedPage('/account')))window.location.reload()};
 $('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST',headers:authHeaders()}); } finally { storeAuthToken('');window.location.reload(); } };
+})();
 </script></html>"""
 
 LOGIN_HTML = """<!DOCTYPE html>
