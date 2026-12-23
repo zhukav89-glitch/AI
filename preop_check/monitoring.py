@@ -19,6 +19,7 @@ class JobRegistry:
     DOC_FIELDS = (
         "name", "status", "stage", "message", "size", "kind", "source",
         "pages_done", "pages_total", "documents", "findings", "chars", "warning",
+        "current_page", "activity_done", "activity_total",
     )
 
     def __init__(self, max_jobs: int = 80, ttl_seconds: int = 6 * 3600):

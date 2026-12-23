@@ -70,7 +70,8 @@ class Orchestrator:
         extracted = {}
         for index, f in enumerate(saved):
             self._emit("document", index=index, status="processing",
-                       stage="Извлечение текста", pages_done=0,
+                       stage="Извлечение текста", pages_done=0, pages_total=None,
+                       current_page=1, activity_done=None, activity_total=None,
                        message=f"{f['name']}: старт обработки")
             self._log("ИЗВЛЕЧЕНИЕ", f"[{index + 1}/{len(saved)}] {f['name']} — начало")
             self._emit_progress(
@@ -99,6 +100,7 @@ class Orchestrator:
                        message=(f"{f['name']}: страниц {len(doc.pages)}, символов {chars}"
                                 + (f"; {note}" if note else "")),
                        pages_done=len(doc.pages), pages_total=len(doc.pages),
+                       current_page=None, activity_done=None, activity_total=None,
                        chars=chars, source=source_label, warning=note or None)
             self._log("ИЗВЛЕЧЕНО ТЕКСТА",
                       f"[{index + 1}/{len(saved)}] {f['name']}: страниц {len(doc.pages)}, "
@@ -172,7 +174,8 @@ class Orchestrator:
             idx = file_index.get(file_name)
             if idx is not None:
                 self._emit("document", index=idx, status="processing",
-                           stage="Повторная проверка OCR", pages_done=0,
+                           stage="Повторная проверка OCR", current_page=None,
+                           activity_done=0, activity_total=len(pages),
                            message=f"{file_name}: проверяем страницы {', '.join(map(str, pages))}")
             self._log("ПЕРЕПРОВЕРКА OCR",
                       f"[{step}/{len(pages_to_recheck)}] {file_name}: "
@@ -372,8 +375,16 @@ class Orchestrator:
         done = min(done, total)
         message = str(event.get("message") or "")
         stage = str(event.get("stage") or "Извлечение текста")
-        self._emit("document", index=index, status="processing", stage=stage,
-                   message=message, pages_done=done, pages_total=total)
+        update = {"index": index, "status": "processing", "stage": stage,
+                  "message": message, "current_page": event.get("current_page")}
+        if stage in ("OCR Tesseract", "Текстовый слой PDF"):
+            # Это первичное извлечение всего документа: его страницы.
+            update.update(pages_done=done, pages_total=total, activity_done=None, activity_total=None)
+        else:
+            # Второе чтение идёт по подмножеству слабых страниц: не подменяем
+            # общее число страниц документа размером этого подмножества.
+            update.update(activity_done=done, activity_total=total)
+        self._emit("document", **update)
         percent = 3 + ((index + done / total) / self._files_total) * 70
         self._emit_progress(percent, stage, message)
 

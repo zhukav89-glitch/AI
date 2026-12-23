@@ -298,7 +298,12 @@ function renderMonitorDocs(docs){
   if(!docs.length){box.innerHTML='<div class="m-empty">Файлы ещё не выбраны</div>';return}
   box.innerHTML=docs.map((d,i)=>{
     const status=d.status||'waiting',label=MONITOR_LABELS[status]||status;
-    const pages=d.pages_total?'стр. '+Math.min(d.pages_done||0,d.pages_total)+' / '+d.pages_total:'';
+    let pages='';
+    if(d.pages_total){
+      if(status==='processing'&&d.activity_total){pages='доп. проверка: '+(d.activity_done||0)+' / '+d.activity_total}
+      else if(status==='processing'&&d.current_page){pages='стр. '+d.current_page+' / '+d.pages_total}
+      else{pages='стр. '+Math.min(d.pages_done||0,d.pages_total)+' / '+d.pages_total}
+    }
     const sub=[d.stage||label,pages,d.warning?String(d.warning):''].filter(Boolean).join(' · ');
     const meta=[];if(d.kind)meta.push(d.kind);if(d.size)meta.push(shortSize(d.size));
     if(d.documents!=null)meta.push('частей: '+d.documents);if(d.findings!=null)meta.push('показателей: '+d.findings);
