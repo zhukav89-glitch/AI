@@ -26,7 +26,7 @@ except ImportError:  # Windows — блокировка каталога нуж�
 from analyzer import analyze_case
 from card_text import build_card_text
 from deid import Deidentifier
-from ocr_judge import judge_case, report_section, summary
+from ocr_judge import judge_case, paddle_candidate_pages, report_section, summary
 from parser import DocumentParser, LAB_TYPES, build_patient_card, calc_age
 from report import ReportBuilder
 from rules import applicable_rules, COMORBIDITIES
@@ -101,6 +101,9 @@ class Orchestrator:
                                 for p in extract_params)
         except (TypeError, ValueError):
             pass_progress = True
+        # Первый проход — только Tesseract. Второй/третий OCR запускаем после
+        # разбора и только для страниц с показателями (экономия на 1 vCPU).
+        self.extractor.defer_secondary = True
         for index, f in enumerate(saved):
             self._emit("document", index=index, status="processing",
                        stage="Извлечение текста", pages_done=0, pages_total=None,
@@ -143,6 +146,7 @@ class Orchestrator:
             self._emit_progress(
                 3 + ((index + 1) / self._files_total) * 70, "ИЗВЛЕЧЕНИЕ ТЕКСТА",
                 f"Обработано файлов {index + 1} из {len(saved)}")
+        self.extractor.defer_secondary = False
         self._log("ИЗВЛЕЧЕНО ТЕКСТА",
                   f"{sum(1 for d in extracted.values() if not d.error and not d.ocr_error)} без ошибок извлечения, "
                   f"{sum(1 for d in extracted.values() if d.error)} ошибок, "
@@ -191,6 +195,9 @@ class Orchestrator:
             for d in parts:
                 if d.source != "ocr":
                     continue
+                # Второй голос нужен только там, где Tesseract нашёл показатели.
+                pages.update(int(f.source_page) for f in d.findings
+                             if f.source_kind == "ocr" and f.source_page)
                 is_lab = bool(set(d.all_types) & (LAB_TYPES | {"oam"}))
                 has_missing_value = any(f.value is None and f.qualitative is None
                                         for f in d.findings)
@@ -221,7 +228,8 @@ class Orchestrator:
             changed = self.extractor.recheck_pages(
                 ed, data, pages,
                 progress=(lambda event, file_idx=idx: self._on_extract_event(file_idx, event))
-                if idx is not None else None) if ed is not None and data is not None else False
+                if idx is not None else None,
+                allow_paddle=False) if ed is not None and data is not None else False
             if changed:
                 changed_pages.append(file_name)
                 if ed is not None and data is not None:
@@ -237,6 +245,43 @@ class Orchestrator:
             self._log("ПЕРЕПРОВЕРЕНО OCR",
                       f"Tesseract не распознал часть данных; RapidOCR и OCRmyPDF "
                       f"перепроверили страниц: {retried}, файлов: {len(changed_pages)}")
+
+        # 3б. PaddleOCR — только на страницах, где после первого голосования
+        # остались неподтверждённые или спорные показатели (обычно 2–4 страницы,
+        # а не все сканы). Это главный рычаг времени на 1 vCPU.
+        paddle_candidates = paddle_candidate_pages(docs_by_file, extracted)
+        if paddle_candidates:
+            paddle_total = sum(len(pages) for pages in paddle_candidates.values())
+            self._log("ТРЕТЬЕ ЧТЕНИЕ OCR",
+                      f"Спорных страниц для PaddleOCR: {paddle_total} из "
+                      f"{sum(1 for ed in extracted.values() for p in ed.pages if p.source in ('ocr', 'none'))} "
+                      f"сканированных; остальные не отправляются")
+            for step, (file_name, pages) in enumerate(paddle_candidates.items(), start=1):
+                ed = extracted.get(file_name)
+                data = raw_by_name.get(file_name)
+                if ed is None or data is None:
+                    continue
+                idx = file_index.get(file_name)
+                if idx is not None:
+                    self._emit("document", index=idx, status="processing",
+                               stage="Третье чтение OCR", current_page=None,
+                               activity_done=0, activity_total=len(pages),
+                               message=f"{file_name}: PaddleOCR, спорные страницы {', '.join(map(str, pages))}")
+                self._log("ТРЕТЬЕ ЧТЕНИЕ OCR",
+                          f"[{step}/{len(paddle_candidates)}] {file_name}: "
+                          f"PaddleOCR проверяет только страницы {', '.join(map(str, pages))}")
+                self._emit_progress(81, "ТРЕТЬЕ ЧТЕНИЕ OCR",
+                                    f"{file_name}: PaddleOCR, страниц {len(pages)}")
+                try:
+                    enriched = self.extractor.enrich_paddleocr_pages(ed, data, pages)
+                except Exception:
+                    log.exception("PaddleOCR: ошибка выборочного чтения")
+                    enriched = 0
+                if enriched:
+                    try:
+                        self.extractor.save_cache(ed, data)
+                    except Exception:
+                        log.exception("Не удалось обновить OCR-кэш после PaddleOCR")
         extraction_seconds = time.perf_counter() - extraction_started
 
         # 4. Карточка пациента и защита дат (до валидации — она зависит от дат)

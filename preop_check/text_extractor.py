@@ -100,9 +100,15 @@ class TextExtractor:
     ESCALATE_BELOW = 80          # ниже этой уверенности первый проход повторяется в 216 dpi
     HIGH_CONFIDENCE = 86         # уверенный первичный текст: хватит одного второго чтения
     HIGH_CONF_CYR = 25
+    # Меняется только при изменении состава/настроек OCR-движков, а не при
+    # каждом релизе приложения: иначе любой бамп версии стирает весь OCR-кэш.
+    OCR_CACHE_VERSION = "1.30-selective-v1"
 
     def __init__(self, settings=None):
         self.settings = settings
+        # Оркестратор включает отложенный второй эшелон: после Tesseract он
+        # выбирает страницы по показателям, а не гоняет OCR по всем сканам.
+        self.defer_secondary = False
         self._last_ocr_error = None
         self._progress: Optional[Callable[[dict], None]] = None
         self._current_name = ""
@@ -149,6 +155,13 @@ class TextExtractor:
             "rapidocr_worker_pages": 0,
             "rapidocr_inprocess_pages": 0,
             "rapidocr_cli_pages": 0,
+            "tesseract_seconds": 0.0,
+            "tesseract_page_calls": 0,
+            "tesseract_alt2_calls": 0,
+            "tesseract_table_calls": 0,
+            "tesseract_rotation_calls": 0,
+            "tesseract_psm3_calls": 0,
+            "tesseract_plain_calls": 0,
             "paddleocr_worker_starts": 0,
             "paddleocr_worker_pages": 0,
             "paddleocr_inprocess_pages": 0,
@@ -176,11 +189,10 @@ class TextExtractor:
     def _cache_key(self, data: bytes) -> Optional[str]:
         if not self._cache_dir or not data:
             return None
-        from version import VERSION
         lang = self.settings.ocr_lang if self.settings else "rus+eng"
         digest = hashlib.sha256()
         digest.update(b"preop-ocr-cache\0")
-        digest.update(str(VERSION).encode("ascii", "ignore"))
+        digest.update(self.OCR_CACHE_VERSION.encode("ascii", "ignore"))
         digest.update(b"\0")
         digest.update(lang.encode("utf-8"))
         digest.update(b"\0")
@@ -328,9 +340,12 @@ class TextExtractor:
                                   colorspace=pymupdf.csGRAY)
             img_bytes = pix.tobytes("png")
             self._min_accept_confidence = self.ESCALATE_BELOW
+            tesseract_started = time.perf_counter()
             try:
                 pt = self._image_to_page(i + 1, img_bytes)
             finally:
+                self.stats["tesseract_seconds"] += time.perf_counter() - tesseract_started
+                self.stats["tesseract_page_calls"] += 1
                 self._min_accept_confidence = None
             del pix, img_bytes
             if pt is None or (pt.confidence or 0) < self.ESCALATE_BELOW:
@@ -341,7 +356,12 @@ class TextExtractor:
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(self.HIGH_RENDER_SCALE, self.HIGH_RENDER_SCALE),
                                       colorspace=pymupdf.csGRAY)
                 img_bytes = pix.tobytes("png")
-                high = self._image_to_page(i + 1, img_bytes)
+                tesseract_started = time.perf_counter()
+                try:
+                    high = self._image_to_page(i + 1, img_bytes)
+                finally:
+                    self.stats["tesseract_seconds"] += time.perf_counter() - tesseract_started
+                    self.stats["tesseract_page_calls"] += 1
                 del pix, img_bytes
                 if high is not None and (pt is None or (high.confidence or 0) >= (pt.confidence or 0)):
                     pt = high
@@ -364,7 +384,7 @@ class TextExtractor:
             self._release_unused_memory()
         scan_pages = [i for i, page in enumerate(doc.pages)
                       if page.source in ("ocr", "none")]
-        if scan_pages:
+        if scan_pages and not self.defer_secondary:
             # Строгая последовательность: Tesseract уже завершил работу.
             # RapidOCR запускается на каждой странице-скане, а OCRmyPDF —
             # на слабых; результаты движков хранятся отдельно от Tesseract.
@@ -883,12 +903,14 @@ class TextExtractor:
                                    message=(f"{self._current_name}: PaddleOCR, страница "
                                             f"{index + 1} ({position + 1}/{total})"))
                     try:
-                        pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(3, 3))
+                        # PaddleOCR нужен только как спорный голос: рендерим
+                        # легче и ограничиваем сторону 960 px (см. ниже).
+                        pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(2, 2))
                         image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
                         pix.save(image_path)
                         del pix
                         self._limit_rapidocr_image(
-                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
+                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 960)
                         self._release_unused_memory()
                         text = self._paddleocr_read_page(image_path)
                         if text is None:
@@ -1118,7 +1140,7 @@ class TextExtractor:
         return True
 
     def _recheck_pdf_pages(self, doc: ExtractedDoc, pdf, page_indices: List[int],
-                           ocr_all: bool = False):
+                           ocr_all: bool = False, allow_paddle: bool = True):
         pending = [i for i in page_indices if (i + 1) not in doc.rechecked_pages]
         if not pending:
             return 0
@@ -1140,7 +1162,8 @@ class TextExtractor:
         self._release_unused_memory()
         need_paddle = ([i for i in pending
                         if not (doc.pages[i].engine_texts or {}).get("paddleocr")]
-                       if self._paddleocr_reader_enabled() and not self._paddleocr_unavailable
+                       if (allow_paddle and self._paddleocr_reader_enabled()
+                           and not self._paddleocr_unavailable)
                        else [])
         if need_paddle:
             # На VPS 2 ГБ RapidOCR worker и модели PaddleOCR одновременно не
@@ -1171,8 +1194,13 @@ class TextExtractor:
         else:
             vlm = {}
         self._release_unused_memory()
-        ocr_pages = [i for i in pending if ocr_all or doc.pages[i].source == "none"
-                     or self._is_poor(doc.pages[i])]
+        # OCRmyPDF — только резерв, когда RapidOCR не дал текста: на 1 vCPU
+        # полный проход стоит десятки секунд и в рабочем отчёте не добавил
+        # ни одного подтверждённого значения.
+        ocr_pages = [i for i in pending
+                     if not (rapid.get(i) or "").strip()
+                     and (ocr_all or doc.pages[i].source == "none"
+                          or self._is_poor(doc.pages[i]))]
         if ocr_pages:
             ocr_started = time.perf_counter()
             try:
@@ -1199,7 +1227,8 @@ class TextExtractor:
         return changed
 
     def recheck_pages(self, doc: ExtractedDoc, data: bytes, pages: List[int],
-                      progress: Optional[Callable[[dict], None]] = None) -> bool:
+                      progress: Optional[Callable[[dict], None]] = None,
+                      allow_paddle: bool = True) -> bool:
         """Повторно проверяет указанные страницы документа после первого разбора.
 
         Используется оркестратором, когда Tesseract прочитал страницу с нормальной
@@ -1223,7 +1252,8 @@ class TextExtractor:
         try:
             if data[:4] == b"%PDF" and pymupdf:
                 pdf = pymupdf.open(stream=data, filetype="pdf")
-                self._recheck_pdf_pages(doc, pdf, pending, ocr_all=True)
+                self._recheck_pdf_pages(doc, pdf, pending, ocr_all=True,
+                                        allow_paddle=allow_paddle)
                 pdf.close()
             elif data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
                 self._recheck_image_pages(doc, data, pending)
@@ -1234,6 +1264,46 @@ class TextExtractor:
         after = sum(len(values) for page in doc.pages
                     for values in (page.engine_texts or {}).values())
         return after > before or len(doc.secondary_changed_pages) > before_changed
+
+    def enrich_paddleocr_pages(self, doc: ExtractedDoc, data: bytes,
+                               pages: List[int]) -> int:
+        """Прочитать PaddleOCR только выбранные 1-based страницы PDF.
+
+        Запускается оркестратором после первого разбора, когда уже известно,
+        на каких страницах есть неподтверждённые/спорные показатели.
+        """
+        if (not pages or not self._paddleocr_reader_enabled()
+                or self._paddleocr_unavailable or data[:4] != b"%PDF" or not pymupdf):
+            return 0
+        pending = []
+        for number in pages:
+            index = int(number) - 1
+            if not 0 <= index < len(doc.pages):
+                continue
+            page = doc.pages[index]
+            if (page.source in ("ocr", "none")
+                    and not (page.engine_texts or {}).get("paddleocr")):
+                pending.append(index)
+        if not pending:
+            return 0
+        pdf = pymupdf.open(stream=data, filetype="pdf")
+        # Низкая память: RapidOCR worker не должен жить одновременно с PaddleOCR.
+        self._stop_rapidocr_worker()
+        self._release_unused_memory()
+        started = time.perf_counter()
+        try:
+            results = self._paddleocr_candidates(pdf, pending)
+        finally:
+            self.stats["paddleocr_seconds"] += time.perf_counter() - started
+            self.stats["paddleocr_pages"] += len(pending)
+            self._stop_paddleocr_worker()
+            self._release_unused_memory()
+            pdf.close()
+        changed = 0
+        for index, text in results.items():
+            if self._record_engine_texts(doc, index, paddle_text=text):
+                changed += 1
+        return changed
 
     def _recheck_image_pages(self, doc: ExtractedDoc, data: bytes, page_indices: List[int]):
         if page_indices != [0]:
@@ -1277,7 +1347,7 @@ class TextExtractor:
                         image_path = os.path.join(tmp, "paddle-page-1.png")
                         image.save(image_path, format="PNG")
                         self._limit_rapidocr_image(
-                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
+                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 960)
                         text = self._paddleocr_read_page(image_path)
                         if text is None:
                             self._paddleocr_unavailable = True
@@ -1354,16 +1424,18 @@ class TextExtractor:
                 # повороты/дополнительные чтения, а сразу перечитываем в 216 dpi.
                 return best
             # Слабый результат — пробуем повороты (запасной путь, если OSD не справился)
-            if self._is_poor(best):
+            if self._is_poor(best) and not self._osd_valid:
                 for angle in (90, 180, 270):
                     g2 = prepare_gray(image.rotate(angle, expand=True))
                     c2 = remove_table_lines(g2)
+                    self.stats["tesseract_rotation_calls"] += 1
                     cand = self._ocr_pil(c2, page_num, psm=6)
                     if cand is not None and self._better(cand, best):
                         best, gray, clean = cand, g2, c2
             # Нетабличные страницы (лента ЭКГ, заключения): psm 6 дает мусор,
             # автоматическая разметка psm 3 читает их лучше
             if best is None or (best.confidence or 0) < 60:
+                self.stats["tesseract_psm3_calls"] += 1
                 cand = self._ocr_pil(gray, page_num, psm=3)
                 if cand is not None and (best is None or (cand.confidence or 0) > (best.confidence or 0)):
                     best = cand
@@ -1387,6 +1459,7 @@ class TextExtractor:
                     try:
                         timg = table_rows_image(gray)
                         if timg is not None:
+                            self.stats["tesseract_table_calls"] += 1
                             table_text = pytesseract.image_to_string(
                                 timg, lang=lang, config="--psm 6", timeout=self.OCR_TIMEOUT)
                             best.table_text = table_text
@@ -1395,6 +1468,7 @@ class TextExtractor:
                     table_good = (self._secondary_text_ok(table_text or "")
                                   and len((table_text or "").strip()) >= 0.5 * len(best.text.strip()))
                     if not table_good:
+                        self.stats["tesseract_plain_calls"] += 1
                         plain = self._ocr_pil(gray, page_num, psm=6)
                         if plain is not None and plain.text.strip():
                             if (plain.confidence or 0) > (best.confidence or 0) + 2:
@@ -1408,25 +1482,31 @@ class TextExtractor:
                 # «Инвитро» с линиями под каждой строкой) стирание линий задевает
                 # цифры: «5.2» -> «65.2», «138» -> «BB». Основным становится
                 # чтение с большей уверенностью, второе идет в голосование.
+                self.stats["tesseract_plain_calls"] += 1
                 plain = self._ocr_pil(gray, page_num, psm=6)
                 if plain is not None and plain.text.strip():
                     if (plain.confidence or 0) > (best.confidence or 0) + 2:
                         plain.skew = best.skew
                         best, plain = plain, best
                     best.alt_text = plain.text
-                # Еще одно чтение: бинаризация (другая предобработка).
-                try:
-                    best.alt2_text = pytesseract.image_to_string(
-                        clean.point(lambda v: 0 if v < 170 else 255),
-                        lang=lang, config="--psm 6", timeout=self.OCR_TIMEOUT)
-                except Exception as e:
-                    log.warning("Чтение после бинаризации не выполнено: %s", e)
+                # Ещё одно чтение с бинаризацией дорого на 1 vCPU. Оставляем
+                # возможность включить его для сложных сканов через env.
+                if os.getenv("PREOP_TESSERACT_ALT2", "0").strip().lower() in (
+                        "1", "true", "yes", "on"):
+                    try:
+                        self.stats["tesseract_alt2_calls"] += 1
+                        best.alt2_text = pytesseract.image_to_string(
+                            clean.point(lambda v: 0 if v < 170 else 255),
+                            lang=lang, config="--psm 6", timeout=self.OCR_TIMEOUT)
+                    except Exception as e:
+                        log.warning("Чтение после бинаризации не выполнено: %s", e)
                 # Чтение таблицы по ячейкам: таблицу режем по линиям и собираем
                 # строки «показатель  значение  единицы  референс» заново. Так значение
                 # не «съезжает» в соседнюю строку, если строки бланка перекошены.
                 try:
                     timg = table_rows_image(gray)
                     if timg is not None:
+                        self.stats["tesseract_table_calls"] += 1
                         best.table_text = pytesseract.image_to_string(
                             timg, lang=lang, config="--psm 6", timeout=self.OCR_TIMEOUT)
                 except Exception as e:
