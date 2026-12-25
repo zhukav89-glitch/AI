@@ -254,6 +254,13 @@ class Orchestrator:
             paddle_limit = 1
         paddle_candidates = paddle_candidate_pages(
             docs_by_file, extracted, max_pages=paddle_limit)
+        # Кэш уже содержит результаты своего OCR-прохода. Не добавляем к нему
+        # новые страницы PaddleOCR при каждом повторном запуске: иначе шумные
+        # чтения накапливаются, а время растёт без пользы.
+        paddle_candidates = {
+            file_name: pages for file_name, pages in paddle_candidates.items()
+            if not getattr(extracted.get(file_name), "cache_hit", False)
+        }
         if paddle_candidates:
             paddle_total = sum(len(pages) for pages in paddle_candidates.values())
             self._log("ТРЕТЬЕ ЧТЕНИЕ OCR",
