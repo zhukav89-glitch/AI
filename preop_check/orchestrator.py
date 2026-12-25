@@ -11,6 +11,7 @@
 import hashlib
 import inspect
 import json
+import time
 
 from version import VERSION, install_check
 import logging
@@ -51,6 +52,27 @@ class Orchestrator:
                 comorbidity_keys: Optional[List[str]] = None,
                 diagnosis: str = "",
                 progress: Optional[Callable[[dict], None]] = None) -> Dict:
+        """Выполнить задание и обязательно освободить OCR-процессы после него."""
+        self.extractor.reset_stats()
+        started = time.perf_counter()
+        try:
+            result = self._process(
+                files, direction, operation, anesthesia, surgery_date_str,
+                comorbidity_keys, diagnosis, progress)
+            if isinstance(result, dict):
+                timings = dict(result.get("timings") or {})
+                timings["total_seconds"] = round(time.perf_counter() - started, 3)
+                timings.update(self.extractor.timing_summary())
+                result["timings"] = timings
+            return result
+        finally:
+            self.extractor.close()
+
+    def _process(self, files: List[Dict], direction: str = "", operation: str = "",
+                 anesthesia: str = "", surgery_date_str: str = "",
+                 comorbidity_keys: Optional[List[str]] = None,
+                 diagnosis: str = "",
+                 progress: Optional[Callable[[dict], None]] = None) -> Dict:
         self.status_log = []
         self._progress = progress
         self._files_total = max(1, len(files))
@@ -70,6 +92,7 @@ class Orchestrator:
             "pages_done": 0, "pages_total": None,
         } for f in saved])
 
+        extraction_started = time.perf_counter()
         # 2. Извлечение текста
         extracted = {}
         try:
@@ -214,6 +237,7 @@ class Orchestrator:
             self._log("ПЕРЕПРОВЕРЕНО OCR",
                       f"Tesseract не распознал часть данных; RapidOCR и OCRmyPDF "
                       f"перепроверили страниц: {retried}, файлов: {len(changed_pages)}")
+        extraction_seconds = time.perf_counter() - extraction_started
 
         # 4. Карточка пациента и защита дат (до валидации — она зависит от дат)
         card = build_patient_card(docs)
@@ -328,6 +352,7 @@ class Orchestrator:
             "report_markdown": report_md,
             "card_text": card_text,
             "ocr_quality": summary(verdicts),
+            "timings": {"extraction_seconds": round(extraction_seconds, 3)},
             "audit_log": self.status_log,
             "deid_note": "Оригиналы сохранены локально. Имена файлов могут содержать ПДн; JSON и отчет не предназначены для передачи наружу. Защита папки настраивается администратором.",
         }
