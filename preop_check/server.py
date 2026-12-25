@@ -652,6 +652,18 @@ class Handler(BaseHTTPRequestHandler):
                     logging.exception("bearer session verification error")
         return None
 
+    def _has_bearer(self) -> bool:
+        return self.headers.get("Authorization", "").strip().lower().startswith("bearer ")
+
+    def _client_ip(self) -> str:
+        peer = self.client_address[0] if self.client_address else ""
+        if peer in ("127.0.0.1", "::1"):
+            forwarded = (self.headers.get("X-Real-IP")
+                         or self.headers.get("X-Forwarded-For", "").split(",")[0]).strip()
+            if forwarded:
+                return forwarded[:128]
+        return peer
+
     def _read_json(self, limit: int):
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -777,8 +789,10 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", job_id):
                 self._json(404, {"success": False, "error": "Задача мониторинга не найдена"})
                 return
+            # Видеть чужое задание в реальном времени может только администратор;
+            # врачи/аудиторы работают с завершёнными отчётами через историю.
             snapshot = jobs.snapshot(job_id, username,
-                                     allow_any=_can(username, "history:read_all"))
+                                     allow_any=_can(username, "admin:users"))
             if snapshot is None:
                 self._json(404, {"success": False,
                                  "error": "Задача не найдена: возможно, сервер был перезапущен"})
@@ -842,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 filename = "preop-report-{}.{}".format(item["id"], extension)
                 _audit_event(username, "report.export", target=str(item["id"]),
                              details={"format": fmt, "owner": item.get("username", "")},
-                             ip=self.client_address[0])
+                             ip=self._client_ip())
                 self._send(
                     200, data, content_type,
                     [("Content-Disposition", 'attachment; filename="{}"'.format(filename))],
@@ -850,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _audit_event(username, "report.view", target=str(item["id"]),
                          details={"owner": item.get("username", "")},
-                         ip=self.client_address[0])
+                         ip=self._client_ip())
             self._json(200, {"success": True, **item})
         elif path == "/api/health":
             import shutil
@@ -908,8 +922,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/logout":
             username = self._current_user()
+            if username and not self._has_bearer():
+                self._json(403, {"success": False,
+                                 "error": "Для выхода требуется Bearer-токен"})
+                return
             if username:
-                _audit_event(username, "logout", ip=self.client_address[0])
+                _audit_event(username, "logout", ip=self._client_ip())
             self._json(200, {"success": True},
                        [("Set-Cookie", authlib.session_cookie("", max_age=0))])
             return
@@ -925,6 +943,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not _can(username, "analysis:run"):
             self._json(403, {"success": False, "error": "Недостаточно прав для запуска анализа"})
+            return
+        if not self._has_bearer():
+            self._json(403, {"success": False,
+                             "error": "Для запуска анализа требуется Bearer-токен"})
             return
         try:
             payload = self._read_json(MAX_ANALYZE_BODY_BYTES)
@@ -993,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 user = authlib.create_user(username, password, display_name, role=role)
                 _audit_event(actor, "admin.user_create", target=user["username"],
-                             details={"role": user["role"]}, ip=self.client_address[0])
+                             details={"role": user["role"]}, ip=self._client_ip())
                 self._json(201, {"success": True, "user": user})
                 return
             if path == "/api/admin/users/role":
@@ -1011,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
                 user = authlib.set_user_role(actor, target, role)
                 _audit_event(actor, "admin.role_change", target=target,
                              details={"from": old_role or "", "to": user["role"]},
-                             ip=self.client_address[0])
+                             ip=self._client_ip())
                 self._json(200, {"success": True, "user": user})
                 return
             if path == "/api/admin/users/status":
@@ -1025,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
                 user = authlib.set_user_active(actor, target, active)
                 action = "admin.user_enable" if active else "admin.user_disable"
                 _audit_event(actor, action, target=target,
-                             details={"active": active}, ip=self.client_address[0])
+                             details={"active": active}, ip=self._client_ip())
                 self._json(200, {"success": True, "user": user})
                 return
             if path == "/api/admin/users/password":
@@ -1036,9 +1058,13 @@ class Handler(BaseHTTPRequestHandler):
                                      "error": "Укажите пользователя и новый пароль"})
                     return
                 target = authlib.normalize_username(username)
+                if target == actor:
+                    self._json(400, {"success": False,
+                                     "error": "Для смены собственного пароля используйте личный кабинет"})
+                    return
                 user = authlib.admin_reset_password(actor, target, new_password)
                 _audit_event(actor, "admin.password_reset", target=target,
-                             ip=self.client_address[0])
+                             ip=self._client_ip())
                 self._json(200, {"success": True, "user": user,
                                  "message": "Пароль сброшен; прежние сессии пользователя завершены"})
                 return
@@ -1078,7 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
             logging.warning("failed login attempt for %r", username.strip().lower()[:64])
             rejected = username.strip().lower()[:64]
             _audit_event(rejected, "login.failure", target=rejected,
-                         ip=self.client_address[0])
+                         ip=self._client_ip())
             self._json(401, {"success": False, "error": "Неверный логин или пароль"})
             return
         try:
@@ -1094,7 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             logging.exception("last login update error")
         _audit_event(user["username"], "login.success", target=user["username"],
-                     ip=self.client_address[0])
+                     ip=self._client_ip())
         self._json(
             200,
             {"success": True, "username": user["username"],
@@ -1142,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         logging.info("registered new user %r", user["username"])
         _audit_event(user["username"], "register", target=user["username"],
-                     ip=self.client_address[0])
+                     ip=self._client_ip())
         self._json(
             201,
             {"success": True, "username": user["username"],
@@ -1155,6 +1181,10 @@ class Handler(BaseHTTPRequestHandler):
         username = self._current_user()
         if not username:
             self._json(401, {"success": False, "error": "Требуется авторизация"})
+            return
+        if not self._has_bearer():
+            self._json(403, {"success": False,
+                             "error": "Для смены пароля требуется Bearer-токен"})
             return
         payload = self._read_json(8192)
         if payload is None:
@@ -1192,7 +1222,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         logging.info("password changed for %r", username)
         _audit_event(username, "password.change", target=username,
-                     ip=self.client_address[0])
+                     ip=self._client_ip())
         self._json(
             200,
             {"success": True,
