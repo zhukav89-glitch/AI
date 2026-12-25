@@ -43,6 +43,8 @@ def _scrub_conclusion(text: str) -> str:
         text,
     )
     text = re.sub(r"[\"'“”‘’|]+", " ", text)
+    text = re.sub(r"(?<!\w)/(?!\w)", " ", text)
+    text = re.sub(r"([А-Яа-яЁё])\1{2,}", r"\1\1", text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"\s+([.,;:])", r"\1", text)
     text = re.sub(r"\bЗаключение\s*:\s*[).\s]*$", "", text, flags=re.I)

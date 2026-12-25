@@ -122,12 +122,14 @@ class DocSummaryTests(unittest.TestCase):
         self.assertNotIn("наблюдение", value)
 
     def test_generic_conclusion_drops_ocr_noise_and_referral_tail(self):
-        text = ("Маммография\nЗаключение: Диффузный фиброаденоматоз. "
+        text = ("Маммография\nЗаключение: Выраженный дифффузный фиброаденоматоз. "
                 "Категория по BI-RADS- 0. Плотность по АСВ: тип D. "
                 "MEE oa | УЗИ молочных желёз (дообследование) fro >, и BE Mew of")
         value = summarize_document("mammo", text)
         self.assertIn("BI-RADS", value)
         self.assertIn("тип D", value)
+        self.assertIn("диффузный фиброаденоматоз", value)
+        self.assertNotIn(" /", value)
         for noise in ("MEE", "fro", "Mew", "УЗИ молочных желёз", "дообследование"):
             self.assertNotIn(noise, value)
 

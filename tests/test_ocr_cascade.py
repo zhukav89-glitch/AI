@@ -142,6 +142,22 @@ class OcrCascadeTests(unittest.TestCase):
             self.assertIs(retry.call_args.kwargs["allow_paddle"], False)
         self.assertIn("135", result["report_markdown"])
 
+    def test_cached_document_is_not_enriched_with_new_paddle_pages(self):
+        settings = Settings(storage_dir="unused")
+        ed = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
+        ed.cache_hit = True
+        saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
+        orch = Orchestrator(settings)
+        with mock.patch.object(orch, "_save_files", return_value=saved), \
+                mock.patch.object(orch.extractor, "extract", return_value=ed), \
+                mock.patch.object(orch.extractor, "recheck_pages", return_value=False), \
+                mock.patch("orchestrator.paddle_candidate_pages",
+                           return_value={"scan.pdf": [1]}), \
+                mock.patch.object(orch.extractor, "enrich_paddleocr_pages",
+                                  return_value=1) as enrich:
+            orch.process(saved, surgery_date_str="2026-12-22")
+        enrich.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

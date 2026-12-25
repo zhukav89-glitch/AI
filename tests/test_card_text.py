@@ -173,6 +173,18 @@ class CardTextTests(unittest.TestCase):
         self.assertIn("ПРОТИВОРЕЧИЕ", line(t, "Аллергоанамнез"))
         self.assertIn("лидокаин", line(t, "Аллергоанамнез"))
 
+    def test_allergy_line_does_not_include_gynecological_history(self):
+        ter = (TER + "Аллергоанамнез: Наличие аллергии: Нет\n"
+               "ГИНЕКОЛОГИЧЕСКИЙ АНАМНЕЗ: Менархе с 13 лет. Менструальный цикл регулярный.\n"
+               "Состояние пациента: Удовлетворительное.\n"
+               "Диагноз: Здорова\n")
+        text, _ = run({"a.pdf": ("text_layer", ter)})
+        row = line(text, "Аллергоанамнез:")
+        self.assertIn("Наличие аллергии: Нет", row)
+        self.assertNotIn("ГИНЕКОЛОГИЧЕСКИЙ", row)
+        self.assertNotIn("Менархе", row)
+        self.assertNotIn("Состояние пациента", row)
+
     def test_operation_diagnosis_first(self):
         f = {"a.pdf": ("text_layer", TER + "Диагноз: Гипертоническая болезнь"),
              "b.pdf": ("text_layer", GYN + "Диагноз: Миома матки")}

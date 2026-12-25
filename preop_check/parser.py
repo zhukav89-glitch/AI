@@ -445,6 +445,14 @@ class DocumentParser:
             for ci, text in enumerate(chunks):
                 pt = PageText(page.page, text, page.source, page.confidence,
                               alt_text=alt_p[ci], table_text=tab_p[ci], alt2_text=alt2_p[ci])
+                if len(chunks) == 1:
+                    # Для страницы без разбиения на несколько бланков даём
+                    # парсеру независимые чтения: иначе ПТИ, прочитанный только
+                    # RapidOCR+PaddleOCR, не попадёт в findings основного отчёта.
+                    pt.engine_texts = {
+                        str(engine): [str(t) for t in texts]
+                        for engine, texts in (getattr(page, "engine_texts", None) or {}).items()
+                    }
                 pt.shared = {n for n, fl in (("alt", alt_s[ci]), ("alt2", alt2_s[ci]),
                                              ("table", tab_s[ci])) if fl}
                 ed = ExtractedDoc(name, [pt], ocr_error=doc.ocr_error)
@@ -852,6 +860,33 @@ class DocumentParser:
                 if page.source == "ocr" and len(texts) < 2:
                     f.readings = 1
                 result.append(f)
+            # ПТИ иногда отсутствует в Tesseract-тексте, но его независимо
+            # читают RapidOCR и PaddleOCR. Два согласных независимых голоса
+            # позволяют внести показатель в основной отчёт, не ослабляя
+            # правило подтверждения.
+            if (dictionary is ANALYTES and page.source == "ocr"
+                    and not any(f.analyte == "пти" for f in result)):
+                by_engine = {}
+                secondary_candidates = []
+                for engine in ("rapidocr", "paddleocr"):
+                    engine_candidates = []
+                    for secondary_text in (page.engine_texts or {}).get(engine, []) or []:
+                        parsed_secondary = self._parse_lines(
+                            secondary_text, dictionary, name, page.page)
+                        if "пти" in parsed_secondary:
+                            engine_candidates.append(parsed_secondary["пти"])
+                    if engine_candidates:
+                        secondary_candidates.extend(engine_candidates)
+                        merged_engine = self._merge_readings(
+                            engine_candidates, dictionary["пти"].get("plaus"))
+                        if merged_engine.value is not None:
+                            by_engine[engine] = round(merged_engine.value, 6)
+                if len(by_engine) >= 2 and len(set(by_engine.values())) == 1:
+                    merged_secondary = self._merge_readings(
+                        secondary_candidates, dictionary["пти"].get("plaus"))
+                    merged_secondary.source_kind = page.source
+                    merged_secondary.readings = len(by_engine)
+                    result.append(merged_secondary)
         seen, uniq = set(), []
         for f in result:
             if f.analyte in seen:
