@@ -27,6 +27,9 @@ fi
 
 cd "$APP_DIR"
 
+echo "CPU cores: $(nproc 2>/dev/null || true)"
+lscpu 2>/dev/null | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket)' || true
+
 for cmd in python3 tesseract curl systemctl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Required command is missing: $cmd" >&2
