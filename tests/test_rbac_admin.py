@@ -171,6 +171,17 @@ class AdminHttpTests(unittest.TestCase):
             "username": "doctor", "active": False,
         }, headers=cookie_only)
         self.assertEqual(status, 403)
+        status, _, _ = self._request("/api/account/password", {
+            "current_password": PASSWORD, "new_password": "Cookie-CSRF-Password-2026!",
+        }, headers=cookie_only)
+        self.assertEqual(status, 403)
+        status, _, _ = self._request("/api/logout", {}, headers=cookie_only)
+        self.assertEqual(status, 403)
+        status, user_payload = self._login("user")
+        self.assertEqual(status, 200)
+        status, _, _ = self._request("/api/analyze", {"files": []}, headers={
+            "Cookie": "preop_session=" + user_payload["token"]})
+        self.assertEqual(status, 403)
         users = json.loads(body)["users"]
         self.assertEqual({item["username"] for item in users}, {"admin", "doctor", "user", "auditor"})
         self.assertTrue(all("password_hash" not in item for item in users))
@@ -232,6 +243,10 @@ class AdminHttpTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, body, _ = self._request("/api/admin/users/role", {
             "username": "admin", "role": "doctor",
+        }, headers=headers)
+        self.assertEqual(status, 400)
+        status, body, _ = self._request("/api/admin/users/password", {
+            "username": "admin", "new_password": "Self-Reset-Password-2026!",
         }, headers=headers)
         self.assertEqual(status, 400)
         status, body, _ = self._request("/api/admin/audit?limit=200", headers=headers)

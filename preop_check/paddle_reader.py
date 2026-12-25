@@ -16,6 +16,10 @@ _engine = None
 _engine_lock = threading.Lock()
 
 
+class PaddleReaderUnavailable(RuntimeError):
+    """PaddleOCR установлен, но не смог инициализировать движок."""
+
+
 def _get_engine():
     global _engine
     if _engine is not None:
@@ -38,7 +42,8 @@ def _get_engine():
             except (TypeError, ValueError) as exc:
                 last_error = exc
         if _engine is None:
-            raise last_error or RuntimeError("PaddleOCR не инициализирован")
+            raise PaddleReaderUnavailable(
+                "PaddleOCR не инициализирован: {}".format(last_error or "нет подходящего конструктора"))
     return _engine
 
 

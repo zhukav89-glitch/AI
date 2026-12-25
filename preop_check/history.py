@@ -285,7 +285,7 @@ def list_audit(limit: int = 200, offset: int = 0, actor: str = "",
             "SELECT COUNT(*) AS n FROM audit_log" + where, params).fetchone()["n"]
         rows = connection.execute(
             "SELECT id, created_at, actor, action, target, details_json, ip "
-            "FROM audit_log" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            "FROM audit_log" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
         ).fetchall()
     finally:
