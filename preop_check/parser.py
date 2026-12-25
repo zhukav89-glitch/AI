@@ -210,6 +210,52 @@ def _canon_qual(q: str) -> str:
         return "обнаружено"
     return ql
 
+
+# Латинские двойники в OCR-единицах: «КЛ/MКЛ», «g/l», «ЕД/Л».
+_UNIT_LOOKALIKES = str.maketrans({
+    "a": "а", "b": "в", "c": "с", "d": "д", "e": "е", "g": "г",
+    "h": "н", "k": "к", "l": "л", "m": "м", "o": "о", "p": "р",
+    "t": "т", "x": "х", "y": "у",
+})
+_CANONICAL_UNITS = {
+    "ммоль/л": "ммоль/л",
+    "мкмоль/л": "мкмоль/л",
+    "г/л": "г/л",
+    "г/дл": "г/дл",
+    "ед/л": "ед/л",
+    "сек": "сек",
+    "%": "%",
+    "мм/час": "мм/час",
+    "мм/ч": "мм/час",
+    "кл/мкл": "кл/мкл",
+    "клеток/мкл": "кл/мкл",
+    "уе": "у.е.",
+    "10^9/л": "10^9/л",
+    "10*9/л": "10^9/л",
+    "10^12/л": "10^12/л",
+    "10*12/л": "10^12/л",
+}
+
+
+def canonical_unit(unit: Optional[str]) -> Optional[str]:
+    """Канонизировать единицу; сомнительный OCR-мусор не должен давать CHECK.
+
+    «r/n» — часто OCR «г/л»; «/o», «0-35», «None» — не единицы, а обрывки
+    значения/референса. Неизвестный токен отбрасывается как отсутствие
+    единицы: иначе один мусорный движок блокировал бы подтверждение двух
+    согласных точных чтений.
+    """
+    raw = (unit or "").strip().lower().replace("ё", "е")
+    if not raw or raw in ("none", "null", "—", "-"):
+        return None
+    raw = raw.replace("μ", "мк").replace("µ", "мк")
+    compact = re.sub(r"[\s.]+", "", raw)
+    if compact in ("r/n", "r\\n"):
+        compact = "г/л"
+    normalized = compact.translate(_UNIT_LOOKALIKES)
+    return _CANONICAL_UNITS.get(normalized)
+
+
 _DATE_RX = re.compile(r"\b(\d{2})[./](\d{2})[./](\d{4})\b")
 _NUM = re.compile(r"^-?\d{1,6}([.,]\d{1,3})?$")
 # В лабораторных таблицах OCR/текстовый слой часто печатают границу нормы
@@ -677,7 +723,19 @@ class DocumentParser:
         if any(t in LAB_TYPES for t in types):
             d.findings = self._parse_findings(name, doc, ANALYTES)
         if "oam" in types:
-            d.findings += self._parse_findings(name, doc, URINE_ANALYTES)
+            urine_findings = self._parse_findings(name, doc, URINE_ANALYTES)
+            # На смешанном листе ОАК+ОАМ «Билирубин отрицательно» относится к
+            # моче. Не даём ему одновременно стать ошибочным «кровяным»
+            # билирубином: серологический/мочевой qualitative-дубль удаляем.
+            urine_keys = {
+                (f.analyte.split(": ", 1)[1], f.source_file, f.source_page)
+                for f in urine_findings if f.analyte.startswith("моча: ")
+            }
+            d.findings = [
+                f for f in d.findings
+                if not (f.qualitative and (f.analyte, f.source_file, f.source_page) in urine_keys)
+            ]
+            d.findings += urine_findings
 
         return d
 
@@ -885,6 +943,8 @@ class DocumentParser:
 
     def _parse_lines(self, text: Optional[str], dictionary: Dict, fname: str, page: int) -> Dict[str, Finding]:
         found = self._parse_lines_raw(text, dictionary, fname, page)
+        for f in found.values():
+            f.unit = canonical_unit(f.unit)
         hb = found.get("гемоглобин")
         if hb is not None:
             _hb_g_dl(hb, text or "")
@@ -918,7 +978,8 @@ class DocumentParser:
                 f = self._build_finding(analyte, spec, dictionary, lines, i, fname, page)
                 if f and (analyte not in found or f.value is not None or f.qualitative):
                     found[analyte] = f
-                break
+                # Не останавливаемся: в одной OCR-строке может быть несколько
+                # показателей (например, «Протромбиновое время ... ПТИ ...»).
         return found
 
     def _build_finding(self, analyte: str, spec: Dict, dictionary: Dict, lines: List[str], i: int,

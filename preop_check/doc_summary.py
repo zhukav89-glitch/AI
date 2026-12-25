@@ -16,6 +16,40 @@ def _clean(value) -> str:
     return text.replace("|", "/")
 
 
+_LATIN_KEEP = {
+    "d", "rh", "kell", "asa", "bi", "rads", "ct", "mri", "ekg",
+    "igg", "iga", "igm", "hbsag", "anti", "hcv", "hbv", "hiv",
+    "ca", "he4", "roma", "psa", "c", "e", "k",
+}
+
+
+def _scrub_conclusion(text: str) -> str:
+    """Убрать обрывки OCR-мусора из заключения, сохранив клинический смысл."""
+    text = _clean(text)
+    # В тот же абзац OCR часто склеивает направление на дообследование.
+    text = re.split(
+        r"\b(?:УЗИ\s+молочн\w*|дообслед\w*|рекоменд\w*|консультац\w*|"
+        r"Определение\s+фенотипа|Цитологическое\s+исследован\w*|"
+        r"Микроскопическое\s+исследован\w*|Инструментальная\s+диагностика|"
+        r"Манипуляции|Немедикаментозное\s+лечение)\b",
+        text, maxsplit=1, flags=re.I,
+    )[0]
+    # Короткие чисто латинские токены в русском заключении — обычно мусор
+    # («eT '», «iE | “A», «MEE oa», «fro >»). Аббревиатуры/маркеры оставляем.
+    text = re.sub(
+        r"[A-Za-z]+",
+        lambda m: m.group(0) if (m.group(0).lower() in _LATIN_KEEP
+                                or len(m.group(0)) >= 5) else " ",
+        text,
+    )
+    text = re.sub(r"[\"'“”‘’|]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+([.,;:])", r"\1", text)
+    text = re.sub(r"\bЗаключение\s*:\s*[).\s]*$", "", text, flags=re.I)
+    text = re.sub(r",\s*$", "", text)
+    return _clean(text)
+
+
 def _lines(text: str) -> List[str]:
     result = []
     for raw in (text or "").splitlines():
@@ -186,7 +220,11 @@ _SECTION_STOP = re.compile(
     r"Ответственный|Заведующий|Дата\s+выдачи|\[стр\.|\(подпись|"
     r"Примечание|Заключение\s+не\s+является|"
     r"Эластичное|Противопоказания\s+для|Степень\s+операционно|Планируется|"
-    r"Группа\s+информирован|Группа\s+информированное)",
+    r"Группа\s+информирован|Группа\s+информированное)"
+    r"|^(?:Определение\s+фенотипа|Цитологическое\s+исследован|"
+    r"Микроскопическое\s+исследован|Инструментальная\s+диагностика|"
+    r"Консультации\s+специалистов|Манипуляции|Лечение\b|Немедикаментозное\s+лечение|"
+    r"Режим\s*:|Комплексное\s+предоперац|УЗИ\s+молочн|Дообследован)",
     re.I,
 )
 
@@ -213,7 +251,7 @@ def _conclusion_lines(lines: List[str]) -> str:
                 break
         result = _clean(" ".join(block))
         if result:
-            return result
+            return _scrub_conclusion(result)
     return ""
 
 
@@ -249,7 +287,9 @@ def therapist_summary(text: str) -> str:
             block.append(following)
         value = _clean(" ".join(block))
         if value:
-            return "Толерантность к оперативному лечению: " + _shorten(value, 1600)
+            value = _scrub_conclusion(value)
+            return ("Толерантность к оперативному лечению: "
+                    + _shorten(value, 1600))
     return ""
 
 
@@ -286,7 +326,7 @@ def generic_summary(text: str) -> str:
     lines = _lines(text)
     conclusion = _conclusion_lines(lines)
     if conclusion:
-        return "Заключение: " + _shorten(conclusion, 2500)
+        return "Заключение: " + _shorten(_scrub_conclusion(conclusion), 1400)
     for index, line in enumerate(lines):
         match = re.match(
             r"^(?:Результат\s+(?:цитологического\s+)?исследования|Цитограмма)\s*[:\-–—]?\s*(.*)$",
@@ -300,7 +340,7 @@ def generic_summary(text: str) -> str:
                 block.append(following)
             value = _clean(" ".join(block))
             if value:
-                return _shorten(value, 1400)
+                return _shorten(_scrub_conclusion(value), 1200)
     return ""
 
 

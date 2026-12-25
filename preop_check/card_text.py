@@ -11,6 +11,7 @@ import re
 from datetime import date
 from typing import Dict, List, Optional
 
+from doc_summary import group_summary, summarize_document
 from parser import CONSULT_RX, Document
 
 VERIFY, MANUAL = "[СВЕРИТЬ]", "[ВНЕСТИ ВРУЧНУЮ]"
@@ -381,6 +382,12 @@ class CardTextBuilder:
             return self._absent("Группа крови, резус-фактор, фенотип, антитела, Kell", ["grp"], "НЕ ПРЕДСТАВЛЕНЫ") \
                 if self._rule("grp") else None
         d = max(ds, key=lambda d: d.exam_date or date.min)
+        summary = group_summary(d.text)
+        if summary:
+            if d.source == "ocr":
+                self._check(f"Группа крови и резус: данные прочитаны со скана, сверить ({d.name})")
+                summary += f" {VERIFY}"
+            return f"- Группа крови, резус-фактор, фенотип, антитела, Kell от {_d(d.exam_date)}: {summary}"
         self._check(f"Группа крови и резус: внести по оригиналу, программа их не подтверждает ({d.name})")
         return f"- Группа крови, резус-фактор, фенотип, антитела, Kell от {_d(d.exam_date)}: {MANUAL}"
 
@@ -411,17 +418,20 @@ class CardTextBuilder:
             self._date_check(title, d)
             if i == 0:
                 self._expired(title, d.exam_date, typ)
-            text = sections(d.text).get("conclusion")
-            if not text and typ in ("ter", "anes", "gyn"):
+            # Используем те же очищенные краткие данные, что и в таблице
+            # отчёта: ЭКГ без раздела «Заключение» переносит ритм/ЧСС, а
+            # терапевт — только толерантность, без плана и служебных списков.
+            summary_text = summarize_document(typ, d.text)
+            if not summary_text and typ in ("ter", "anes", "gyn"):
                 out.append(f"- {title} от {_d(d.exam_date)}")
                 continue
-            if not text:
+            if not summary_text:
                 self._check(f"{title}: раздел «Заключение» не найден ({d.name})")
                 out.append(f"- {title} от {_d(d.exam_date)}: {MANUAL}")
                 continue
-            line = f"- {title} от {_d(d.exam_date)}: {text[-1]}"
+            line = f"- {title} от {_d(d.exam_date)}: {summary_text}"
             if d.source == "ocr":
-                self._check(f"{title}: заключение прочитано со скана, сверить текст ({d.name})")
+                self._check(f"{title}: данные прочитаны со скана, сверить текст ({d.name})")
                 line += f" {VERIFY}"
             out.append(line)
         if len(ds) > 1 and typ != "uzi":

@@ -121,6 +121,29 @@ class DocSummaryTests(unittest.TestCase):
         self.assertIn("Без патологии", value)
         self.assertNotIn("наблюдение", value)
 
+    def test_generic_conclusion_drops_ocr_noise_and_referral_tail(self):
+        text = ("Маммография\nЗаключение: Диффузный фиброаденоматоз. "
+                "Категория по BI-RADS- 0. Плотность по АСВ: тип D. "
+                "MEE oa | УЗИ молочных желёз (дообследование) fro >, и BE Mew of")
+        value = summarize_document("mammo", text)
+        self.assertIn("BI-RADS", value)
+        self.assertIn("тип D", value)
+        for noise in ("MEE", "fro", "Mew", "УЗИ молочных желёз", "дообследование"):
+            self.assertNotIn(noise, value)
+
+    def test_therapist_summary_stops_before_service_plan(self):
+        text = (THERAPIST
+                + "\nЗаключение: ) Определение фенотипа по антигенам.\n"
+                + "Цитологическое исследование микропрепарата шейки матки.\n"
+                + "Инструментальная диагностика: Расшифровка электрокардиограммы.\n"
+                + "Лечение: Немедикаментозное лечение: Режим: Амбулаторный.\n")
+        value = therapist_summary(text)
+        self.assertIn("Толерантность к оперативному лечению", value)
+        self.assertIn("забор от 24.04.26 - в работе", value)
+        for noise in ("Определение фенотипа", "Цитологическое исследование",
+                      "Инструментальная диагностика", "Амбулаторный"):
+            self.assertNotIn(noise, value)
+
 
 class TableShowsDocumentDataTests(unittest.TestCase):
     def test_data_present_even_if_expired_or_not_regulated(self):

@@ -284,28 +284,50 @@ def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
 
 
 def summary(verdicts: List[Verdict]) -> Dict:
-    n = {s: sum(v.status == s for v in verdicts) for s in (OK, CHECK, ERROR)}
-    total = len(verdicts)
+    # Доля подтверждения считается только по показателям основной таблицы.
+    # ПТИ/D-димер, которых основной разбор не нашёл, — служебные кандидаты:
+    # показываем их отдельно и не разбавляем ими знаменатель.
+    report_verdicts = [v for v in verdicts if v.in_report]
+    service_verdicts = [v for v in verdicts if not v.in_report]
+    n = {s: sum(v.status == s for v in report_verdicts) for s in (OK, CHECK, ERROR)}
+    total = len(report_verdicts)
     return {"total": total, "confirmed": n[OK], "check": n[CHECK], "error": n[ERROR],
             "confirmed_percent": round(100 * n[OK] / total) if total else None,
-            "items": [asdict(v) for v in verdicts]}
+            "items": [asdict(v) for v in report_verdicts],
+            "service_total": len(service_verdicts),
+            "service_items": [asdict(v) for v in service_verdicts]}
 
 
 def report_section(verdicts: List[Verdict]) -> str:
     s = summary(verdicts)
-    if not s["total"]:
+    report_verdicts = [v for v in verdicts if v.in_report]
+    service_verdicts = [v for v in verdicts if not v.in_report]
+    if not verdicts:
         return ""
-    L = ["", "## Достоверность распознавания", "",
-         f"Подтверждено двумя независимыми OCR: {s['confirmed']} из {s['total']} ({s['confirmed_percent']}%). "
-         f"Проверить: {s['check']}. Ошибка чтения: {s['error']}.", "",
-         "Это доля подтвержденных значений, а не вероятность того, что отчет верен.", "",
-         "| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | PaddleOCR | VLM | Вердикт | Причина |",
-         "|---|---|---|---|---|---|---|---|---|"]
+    header = ("| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | "
+              "PaddleOCR | VLM | Вердикт | Причина |")
+    sep = "|---|---|---|---|---|---|---|---|---|"
     order = {ERROR: 0, CHECK: 1, OK: 2}
-    for v in sorted(verdicts, key=lambda x: order[x.status]):
-        cells = [f"{v.file}, {v.page}", v.analyte] + \
-                [v.values.get(e, "—") for e in
-                 ("tesseract", "rapidocr", "ocrmypdf", "paddleocr", "vlm")] + \
-                [v.status, "; ".join(v.reasons) or "—"]
-        L.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+
+    def rows(values):
+        out = []
+        for v in sorted(values, key=lambda x: order[x.status]):
+            cells = [f"{v.file}, {v.page}", v.analyte] + \
+                    [v.values.get(e, "—") for e in
+                     ("tesseract", "rapidocr", "ocrmypdf", "paddleocr", "vlm")] + \
+                    [v.status, "; ".join(v.reasons) or "—"]
+            out.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+        return out
+
+    L = ["", "## Достоверность распознавания", ""]
+    if report_verdicts:
+        L += [f"Подтверждено двумя независимыми OCR: {s['confirmed']} из {s['total']} "
+              f"({s['confirmed_percent']}%). Проверить: {s['check']}. Ошибка чтения: {s['error']}.", "",
+              "Это доля подтвержденных значений основной таблицы, а не вероятность того, "
+              "что отчет верен.", "", header, sep] + rows(report_verdicts)
+    if service_verdicts:
+        L += ["", "### Служебные показатели вне основной таблицы", "",
+              "Эти кандидаты основной разбор отчёта не нашёл; они не входят в долю "
+              "подтверждения и показаны только для ручной проверки.", "", header, sep] + \
+             rows(service_verdicts)
     return "\n".join(L) + "\n"
