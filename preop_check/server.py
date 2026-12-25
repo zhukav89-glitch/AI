@@ -39,6 +39,7 @@ def _persist_analysis_history(username, payload, result):
             "direction": payload.get("direction") or "",
             "operation": payload.get("operation") or "",
             "anesthesia": payload.get("anesthesia") or "",
+            "diagnosis": payload.get("diagnosis") or "",
             "surgery_date": payload.get("surgery_date") or "",
             "comorbidities": payload.get("comorbidities") or [],
             "files": payload.get("files") or [],
@@ -61,6 +62,7 @@ def _run_analysis_job(job_id, username, payload):
             direction=payload.get("direction") or "",
             operation=payload.get("operation") or "",
             anesthesia=payload.get("anesthesia") or "",
+            diagnosis=payload.get("diagnosis") or "",
             surgery_date_str=payload.get("surgery_date") or "",
             comorbidity_keys=payload.get("comorbidities") or [],
             progress=lambda event: jobs.emit(job_id, event),
@@ -194,6 +196,7 @@ pre{white-space:pre-wrap;font-family:inherit}
  <div><label>Операция (текст)</label><input id="operation" placeholder="например: ТУР простаты"></div>
  <div><label>Анестезия</label><input id="anesthesia" placeholder="например: эндотрахеальный наркоз"></div>
 </div>
+<label>Диагноз, по которому планируется операция</label><input id="diagnosis" placeholder="если пусто, берется из протокола врача и требует подтверждения">
 <label>Сопутствующие патологии (учитываются отдельными строками приказа)</label>
 <div class="chips" id="comorbs">""" + "".join(
     f'<div class="chip" data-key="{k}">{t}</div>' for k, t in COMORB_KEYS) + """</div>
@@ -225,9 +228,12 @@ pre{white-space:pre-wrap;font-family:inherit}
 </div>
 
 <div class="panel hidden" id="resultPanel">
-<div class="tabs"><div class="tab on" data-tab="table">Таблица</div><div class="tab" data-tab="summary">Отчет (текст)</div><div class="tab" data-tab="json">JSON</div></div>
+<div class="tabs"><div class="tab on" data-tab="table">Таблица</div><div class="tab" data-tab="summary">Отчет (текст)</div><div class="tab" data-tab="card">Текст для карты</div><div class="tab" data-tab="json">JSON</div></div>
 <div class="tbl-wrap hidden" id="tab-table"></div>
 <pre class="hidden" id="tab-summary"></pre>
+<div class="hidden" id="tab-card"><b>Проверить перед вставкой:</b><ul id="cardChecks" style="margin:6px 0 10px 20px;font-size:13px"></ul>
+<textarea id="cardText" rows="28" style="width:100%;font:14px/1.5 inherit;padding:10px"></textarea>
+<button class="primary" id="copyCard">Скопировать текст</button></div>
 <pre class="hidden" id="tab-json"></pre>
 <div class="export-row"><span>Скачать отчёт:</span>
   <button type="button" class="export-btn" data-export-format="pdf" disabled>PDF</button>
@@ -263,7 +269,10 @@ drop.ondragleave=()=>drop.classList.remove('hover');
 drop.ondrop=e=>{e.preventDefault();drop.classList.remove('hover');files.push(...e.dataTransfer.files);renderFiles()};
 $('fileList').onclick=e=>{if(e.target.classList.contains('rm')){files.splice(+e.target.dataset.i,1);renderFiles()}};
 $('comorbs').onclick=e=>{if(e.target.classList.contains('chip')){const k=e.target.dataset.key;if(comorbs.has(k)){comorbs.delete(k);e.target.classList.remove('on')}else{comorbs.add(k);e.target.classList.add('on')}}};
-document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));t.classList.add('on');['table','summary','json'].forEach(n=>$('tab-'+n).classList.add('hidden'));$('tab-'+t.dataset.tab).classList.remove('hidden')});
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));t.classList.add('on');['table','summary','card','json'].forEach(n=>$('tab-'+n).classList.add('hidden'));$('tab-'+t.dataset.tab).classList.remove('hidden')});
+
+// execCommand работает и по http, где navigator.clipboard недоступен
+$('copyCard').onclick=()=>{$('cardText').select();$('status').textContent=document.execCommand('copy')?'Текст скопирован':'Не удалось скопировать: выделите текст вручную'};
 
 function esc(s){const d=document.createElement('div');d.textContent=s==null?'—':String(s);return d.innerHTML}
 function mdTable(md){
@@ -373,9 +382,12 @@ function showResult(j){
   const tblStart=summary.indexOf('| №'),tblEnd=summary.indexOf('## В.');
   $('tab-table').innerHTML=mdTable(tblStart>=0?summary.slice(tblStart,tblEnd>0?tblEnd:undefined):summary);
   $('tab-summary').textContent=summary;
+  const ct=j.card_text||{text:'',checks:[]};
+  $('cardText').value=ct.text||'';
+  $('cardChecks').innerHTML=((ct.checks||[]).length?ct.checks:['Замечаний нет']).map(c=>'<li>'+esc(c)+'</li>').join('');
   $('tab-json').textContent=JSON.stringify(j.audit||j,null,2);
   const activeTab=(document.querySelector('.tab.on')||{dataset:{tab:'table'}}).dataset.tab;
-  ['table','summary','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
+  ['table','summary','card','json'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==activeTab));
   historyId=Number.isInteger(j.history_id)?j.history_id:null;
   document.querySelectorAll('.export-btn').forEach(btn=>{btn.disabled=!historyId});
 }
@@ -387,7 +399,7 @@ $('run').onclick=async()=>{
   const timer=setInterval(()=>{$('monitorElapsed').textContent=durationText((Date.now()-monitorStartedAt)/1000)},500);
   try{
     const payload={action:'analyze',async:true,direction:$('direction').value,operation:$('operation').value,
-      anesthesia:$('anesthesia').value,surgery_date:$('surgeryDate').value,
+      anesthesia:$('anesthesia').value,diagnosis:$('diagnosis').value,surgery_date:$('surgeryDate').value,
       comorbidities:[...comorbs],files:[]};
     for(let i=0;i<files.length;i++){
       const f=files[i];
@@ -805,6 +817,7 @@ class Handler(BaseHTTPRequestHandler):
                 direction=payload.get("direction") or "",
                 operation=payload.get("operation") or "",
                 anesthesia=payload.get("anesthesia") or "",
+                diagnosis=payload.get("diagnosis") or "",
                 surgery_date_str=payload.get("surgery_date") or "",
                 comorbidity_keys=payload.get("comorbidities") or [],
             )

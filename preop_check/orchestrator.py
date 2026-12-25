@@ -9,6 +9,7 @@
 Без внешних вызовов: весь конвейер локальный, LLM не используется (MVP).
 """
 import hashlib
+import inspect
 import json
 
 from version import VERSION, install_check
@@ -22,7 +23,9 @@ except ImportError:  # Windows — блокировка каталога нуж�
     fcntl = None
 
 from analyzer import analyze_case
+from card_text import build_card_text
 from deid import Deidentifier
+from ocr_judge import judge_case, report_section, summary
 from parser import DocumentParser, LAB_TYPES, build_patient_card, calc_age
 from report import ReportBuilder
 from rules import applicable_rules, COMORBIDITIES
@@ -46,6 +49,7 @@ class Orchestrator:
     def process(self, files: List[Dict], direction: str = "", operation: str = "",
                 anesthesia: str = "", surgery_date_str: str = "",
                 comorbidity_keys: Optional[List[str]] = None,
+                diagnosis: str = "",
                 progress: Optional[Callable[[dict], None]] = None) -> Dict:
         self.status_log = []
         self._progress = progress
@@ -68,6 +72,12 @@ class Orchestrator:
 
         # 2. Извлечение текста
         extracted = {}
+        try:
+            extract_params = inspect.signature(self.extractor.extract).parameters.values()
+            pass_progress = any(p.name == "progress" or p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in extract_params)
+        except (TypeError, ValueError):
+            pass_progress = True
         for index, f in enumerate(saved):
             self._emit("document", index=index, status="processing",
                        stage="Извлечение текста", pages_done=0, pages_total=None,
@@ -77,9 +87,9 @@ class Orchestrator:
             self._emit_progress(
                 3 + (index / self._files_total) * 70, "ИЗВЛЕЧЕНИЕ ТЕКСТА",
                 f"Файл {index + 1} из {len(saved)}: {f['name']}")
-            doc = self.extractor.extract(
-                f["name"], f["data"],
-                progress=lambda event, idx=index: self._on_extract_event(idx, event))
+            extract_kwargs = {"progress": lambda event, idx=index: self._on_extract_event(idx, event)} \
+                if pass_progress else {}
+            doc = self.extractor.extract(f["name"], f["data"], **extract_kwargs)
             extracted[f["name"]] = doc
             sources = [page.source for page in doc.pages]
             if doc.error:
@@ -222,6 +232,15 @@ class Orchestrator:
         for d in docs:
             for f in d.findings:
                 validate_finding(f, self.settings.ocr_conf_threshold)
+        # У частей составного бланка Document.name дополнен номером страницы;
+        # judge_case ищет страницу по этому имени, поэтому даём ему алиасы.
+        judge_extracted = dict(extracted)
+        for d in docs:
+            if d.name not in judge_extracted:
+                base_name = d.name.split(" [", 1)[0]
+                if base_name in extracted:
+                    judge_extracted[d.name] = extracted[base_name]
+        verdicts = judge_case(docs, judge_extracted)
         self._log("ПРОВЕРЕНО РАСПОЗНАВАНИЕ",
                   f"показателей: {sum(len(d.findings) for d in docs)}")
         self._emit_progress(83, "ПРОВЕРКА РАСПОЗНАВАНИЯ",
@@ -259,6 +278,8 @@ class Orchestrator:
                             f"Применяется правил: {len(rules)}")
         analysis = analyze_case(docs, rules, surgery_date)
         self._log("ПРОАНАЛИЗИРОВАНО", f"правил применимо: {len(rules)}")
+        card_text = build_card_text(docs, extracted, analysis, card, surgery_date, direction,
+                                    operation, anesthesia, diagnosis, comorbidity_keys)
         self._emit_progress(94, "АНАЛИЗ ЗАВЕРШЁН",
                             f"Правил применено: {len(rules)}; формируется отчёт")
 
@@ -271,6 +292,7 @@ class Orchestrator:
             card, direction, operation, anesthesia, surgery_date,
             comorb_titles, analysis, files_meta,
             surgery_date_auto=surgery_date_auto)
+        report_md += report_section(verdicts)
         for index, f in enumerate(saved):
             ed = extracted.get(f["name"])
             parts = docs_by_file.get(f["name"], [])
@@ -304,6 +326,8 @@ class Orchestrator:
                       "findings": len(d.findings),
                       "recognition": "Проверить по оригиналу" if d.source == "ocr" else "Текстовый слой: не гарантия точности"} for d in docs],
             "report_markdown": report_md,
+            "card_text": card_text,
+            "ocr_quality": summary(verdicts),
             "audit_log": self.status_log,
             "deid_note": "Оригиналы сохранены локально. Имена файлов могут содержать ПДн; JSON и отчет не предназначены для передачи наружу. Защита папки настраивается администратором.",
         }

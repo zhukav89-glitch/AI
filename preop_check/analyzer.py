@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Dict, List, Optional
 
+from card_text import INFECTIONS, CardTextBuilder
 from parser import Document, Finding, _is_negative, LAB_TYPES
 from rules import Rule, FALLBACK_REFS
 from doc_summary import summarize_documents
@@ -75,14 +76,19 @@ def analyze_case(docs: List[Document], rules: List[Rule],
             newest = cands[0]
             # Один комплект может состоять из нескольких бланков (ВИЧ, HBsAg, HCV
             # отдельными листами; ЭКГ на нескольких страницах). Берем все бланки
-            # этого типа в пределах 30 дней от самого свежего; срок — по самому старому.
+            # этого типа в пределах 30 дней от самого свежего. Дата, срок и результаты —
+            # по самому последнему; показатель, которого в нем нет, идет со своей датой.
             group = [c for c in cands if c is newest or c.exam_date is None or newest.exam_date is None
                      or (newest.exam_date - c.exam_date).days <= 30]
+            latest = max((c.exam_date for c in group if c.exam_date), default=None)
             d = _merge_group(group)
+            if not rule.required_analytes and latest:
+                # без списка компонентов (ОАМ и др.) старый бланк не дополняет новый
+                keep = {id(f) for c in group if c.exam_date in (latest, None) for f in c.findings}
+                d.findings = [f for f in d.findings if id(f) in keep]
             rr.matched_doc = d.name
             rr.matched_docs = [c.name for c in group]
-            dated = [c.exam_date for c in group if c.exam_date]
-            rr.exam_date = min(dated) if dated else None
+            rr.exam_date = latest
             d.exam_date = rr.exam_date
             matched_docs.update(rr.matched_docs)
 
@@ -125,6 +131,10 @@ def analyze_case(docs: List[Document], rules: List[Rule],
             # --- срок годности ---
             rr.date_status = _date_status(d.exam_date, surgery_date,
                                            rule.validity_days)
+            old = {f.analyte: f.from_date for f in rr.values
+                   if rule.required_analytes and f.from_date and f.from_date != latest}
+            old.update(_older_markers(rule, group, latest))
+            rr.date_status = _add_older(rr.date_status, old, surgery_date, rule.validity_days)
             undated = sum(1 for c in group if c.exam_date is None)
             if undated and len(group) > 1:
                 rr.date_status += f"; дата не найдена у бланков: {undated} из {len(group)}, сверить"
@@ -217,14 +227,15 @@ def _merge_group(group: List[Document]) -> Document:
         return group[0]
     from copy import copy
     d = copy(group[0])
-    # Один показатель в нескольких бланках (ОАК от 14.10 и от 16.10): берем
-    # лучше распознанный, при равенстве — из более свежего бланка (группа уже
-    # отсортирована от свежего к старому). Значения не смешиваются.
+    # Один показатель в нескольких бланках (ОАК от 14.10 и от 16.10): берем из
+    # последнего (группа отсортирована от свежего к старому), даже если он требует
+    # сверки. Лучше распознанный выбираем только среди бланков одной даты.
     def rank(f):
         r = f.recognition or ""
         return 0 if r.startswith(("Подтверждено", "Исправлено")) else 1 if r.startswith("Проверить") else 2
     best: Dict[str, Finding] = {}
     order: List[str] = []
+    taken: Dict[str, Optional[date]] = {}
     dates = {g.exam_date for g in group if g.exam_date}
     for g in group:
         for f in g.findings:
@@ -233,11 +244,40 @@ def _merge_group(group: List[Document]) -> Document:
             if f.analyte not in best:
                 order.append(f.analyte)
                 best[f.analyte] = f
-            elif rank(f) < rank(best[f.analyte]):
+                taken[f.analyte] = g.exam_date
+            elif g.exam_date == taken[f.analyte] and rank(f) < rank(best[f.analyte]):
                 best[f.analyte] = f
     d.findings = [best[a] for a in order]
     d.name = "; ".join(g.name for g in group)
     return d
+
+
+def _older_markers(rule: Rule, group: List[Document], latest: Optional[date]) -> Dict[str, date]:
+    """ВИЧ и гепатиты на разных листах: маркеры, последний результат которых старше даты строки."""
+    out = {}
+    for title, typ, rx in INFECTIONS:
+        if typ in rule.doc_types and typ == "inf":
+            ds = [c.exam_date for c in group if c.exam_date and CardTextBuilder._marker(c.text, rx)]
+            if ds and max(ds) != latest:
+                out[title] = max(ds)
+    return out
+
+
+def _add_older(status: str, old: Dict[str, date], surgery: Optional[date], validity_days) -> str:
+    """Свежая дата не должна скрывать просроченный показатель, взятый из прежнего бланка."""
+    if not old:
+        return status
+    late = {a: d for a, d in old.items()
+            if surgery and validity_days is not None and (surgery - d).days > validity_days}
+    fresh = {a: d for a, d in old.items() if a not in late}
+    if late and not status.startswith("Просрочено"):
+        status = "Просрочено частично: " + ", ".join(
+            f"{a} от {d.strftime('%d.%m.%Y')} ({(surgery - d).days} дн > {validity_days})"
+            for a, d in late.items()) + f"; остальное: {status}"
+    if fresh:
+        status += "; из прежнего бланка: " + ", ".join(
+            f"{a} от {d.strftime('%d.%m.%Y')}" for a, d in fresh.items())
+    return status
 
 
 def _date_status(exam: Optional[date], surgery: Optional[date], validity_days) -> str:

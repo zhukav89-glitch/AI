@@ -18,6 +18,8 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
+import rapid_reader
+
 log = logging.getLogger("preop.text")
 
 try:
@@ -48,6 +50,7 @@ class PageText:
     skew: Optional[float] = None        # угол выравнивания скана, градусы
     table_text: Optional[str] = None    # третье чтение: таблица, разрезанная по линиям на ячейки
     alt2_text: Optional[str] = None     # еще одно чтение: бинаризация (см. _image_to_page)
+    engine_texts: Dict[str, List[str]] = field(default_factory=dict)  # другие OCR-движки
 
 
 @dataclass
@@ -157,6 +160,8 @@ class TextExtractor:
                     skew=item.get("skew"),
                     table_text=item.get("table_text"),
                     alt2_text=item.get("alt2_text"),
+                    engine_texts={str(engine): [str(text) for text in (texts or [])]
+                                  for engine, texts in (item.get("engine_texts") or {}).items()},
                 ))
             if not pages:
                 return None
@@ -308,13 +313,13 @@ class TextExtractor:
             # Не держим освобождённые Pillow/PyMuPDF-арены до конца файла:
             # на 1 ГБ RAM это запас для RapidOCR/OCRmyPDF и меньше свопа.
             self._release_unused_memory()
-        poor_pages = [i for i, page in enumerate(doc.pages)
-                      if page.source == "none" or
-                      (page.source == "ocr" and self._is_poor(page))]
-        if poor_pages:
-            # Строгая последовательность: Tesseract уже завершил работу,
-            # только после этого запускаются RapidOCR и OCRmyPDF.
-            self._recheck_pdf_pages(doc, pdf, poor_pages)
+        scan_pages = [i for i, page in enumerate(doc.pages)
+                      if page.source in ("ocr", "none")]
+        if scan_pages:
+            # Строгая последовательность: Tesseract уже завершил работу.
+            # RapidOCR запускается на каждой странице-скане, а OCRmyPDF —
+            # на слабых; результаты движков хранятся отдельно от Tesseract.
+            self._recheck_pdf_pages(doc, pdf, scan_pages)
         sources = [page.source for page in doc.pages]
         self._emit("log", level="info" if not doc.ocr_error else "warning",
                    stage="ИЗВЛЕЧЕНО ТЕКСТА",
@@ -418,15 +423,52 @@ class TextExtractor:
         output = (proc.stdout or b"").decode("utf-8", "replace")
         return "\n".join(line.strip() for line in output.splitlines() if line.strip())
 
+    @staticmethod
+    def _rapidocr_clean_text(text: str) -> str:
+        return "\n".join(line.strip() for line in (text or "").splitlines() if line.strip())
+
+    def _rapidocr_read_page(self, exe: Optional[str], image_path: str,
+                            tmp: str, env: dict) -> str:
+        """Прочитать страницу через rapid_reader; внешний CLI — только резерв."""
+        try:
+            text = self._rapidocr_clean_text(rapid_reader.read_page(image_path))
+            if text:
+                return text
+        except ImportError as exc:
+            log.debug("RapidOCR rapid_reader недоступен: %s", exc)
+        except Exception as exc:
+            log.warning("RapidOCR rapid_reader, %s: %s: %s",
+                        os.path.basename(image_path), type(exc).__name__, exc)
+        if exe:
+            return self._rapidocr_text_from_file(exe, image_path, tmp, env)
+        return ""
+
+    @staticmethod
+    def _limit_rapidocr_image(image_path: str) -> None:
+        """Ограничить сторону изображения, как это делает боевая обёртка RapidOCR."""
+        try:
+            raw = os.getenv("PREOP_RAPIDOCR_MAX_SIDE_LEN", "1600").strip()
+            max_side = int(raw) if raw else 1600
+        except ValueError:
+            max_side = 1600
+        image_cls = globals().get("Image")
+        if max_side <= 0 or image_cls is None:
+            return
+        try:
+            with image_cls.open(image_path) as image:
+                if max(image.size) <= max_side:
+                    return
+                image.thumbnail((max_side, max_side), image_cls.Resampling.LANCZOS)
+                image.convert("RGB").save(image_path, format="PNG")
+        except Exception as exc:
+            log.debug("Не удалось уменьшить изображение для RapidOCR: %s", exc)
+
     def _rapidocr_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
-        """Запускает RapidOCR (отдельный venv) по отрендеренным страницам PDF."""
+        """Запускает RapidOCR по отрендеренным страницам PDF."""
         results: Dict[int, str] = {}
         if not self._rapidocr_fallback_enabled():
             return results
         exe = self._rapidocr_executable()
-        if not exe:
-            log.info("RapidOCR не установлен — второй движок пропущен")
-            return results
         total = len(page_indices)
         self._emit("log", level="info", stage="ВТОРОЕ ЧТЕНИЕ OCR",
                    message=f"{self._current_name}: RapidOCR проверяет страниц: {total}")
@@ -447,8 +489,9 @@ class TextExtractor:
                         image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
                         pix.save(image_path)
                         del pix
+                        self._limit_rapidocr_image(image_path)
                         self._release_unused_memory()
-                        text = self._rapidocr_text_from_file(exe, image_path, tmp, env)
+                        text = self._rapidocr_read_page(exe, image_path, tmp, env)
                         if text:
                             results[index] = text
                         self._activity("RapidOCR — второе чтение", position + 1, total,
@@ -537,9 +580,33 @@ class TextExtractor:
             log.warning("OCRmyPDF fallback: %s: %s", type(exc).__name__, exc)
         return results
 
+    def _record_engine_texts(self, doc: ExtractedDoc, index: int,
+                             rapid_text: str = "", ocr_text: str = "",
+                             mark_rechecked: bool = False) -> bool:
+        """Сохраняет чтения RapidOCR и OCRmyPDF отдельно от полей Tesseract."""
+        page = doc.pages[index]
+        if page.source == "text_layer":
+            return False
+        if not isinstance(page.engine_texts, dict):
+            page.engine_texts = {}
+        changed = False
+        for engine, text in (("rapidocr", rapid_text), ("ocrmypdf", ocr_text)):
+            clean = (text or "").strip()
+            if not clean:
+                continue
+            values = page.engine_texts.setdefault(engine, [])
+            if clean not in values:
+                values.append(clean)
+                changed = True
+        if changed and page.page not in doc.secondary_changed_pages:
+            doc.secondary_changed_pages.append(page.page)
+        if mark_rechecked and page.page not in doc.rechecked_pages:
+            doc.rechecked_pages.append(page.page)
+        return changed
+
     def _apply_secondary_page(self, doc: ExtractedDoc, index: int,
                               rapid_text: str, ocr_text: str) -> bool:
-        """Добавляет чтения RapidOCR и OCRmyPDF, не теряя результат Tesseract."""
+        """Устаревший помощник голосования Tesseract; конвейер использует engine_texts."""
         page = doc.pages[index]
         if page.source == "text_layer":
             return False
@@ -576,6 +643,7 @@ class TextExtractor:
                 alt_text=alternatives[0] if alternatives else None,
                 alt2_text=alternatives[1] if len(alternatives) > 1 else None,
                 table_text=page.table_text, skew=page.skew,
+                engine_texts=dict(page.engine_texts or {}),
             )
             if all(p.text.strip() for p in doc.pages):
                 doc.ocr_error = None
@@ -596,31 +664,41 @@ class TextExtractor:
                 page=page.page, text=page.text, source=page.source,
                 confidence=page.confidence, alt_text=alt, alt2_text=alt2,
                 table_text=page.table_text, skew=page.skew,
+                engine_texts=dict(page.engine_texts or {}),
             )
         doc.secondary_changed_pages.append(page.page)
         log.info("Второй эшелон OCR: страница %s — RapidOCR=%s, OCRmyPDF=%s",
                  page.page, rapid_ok, ocr_ok)
         return True
 
-    def _recheck_pdf_pages(self, doc: ExtractedDoc, pdf, page_indices: List[int]):
+    def _recheck_pdf_pages(self, doc: ExtractedDoc, pdf, page_indices: List[int],
+                           ocr_all: bool = False):
         pending = [i for i in page_indices if (i + 1) not in doc.rechecked_pages]
         if not pending:
             return 0
         self._emit("log", level="info", stage="ПЕРЕПРОВЕРА OCR",
-                   message=(f"{doc.name}: второе чтение слабых страниц — "
+                   message=(f"{doc.name}: независимая проверка страниц — "
                             f"{', '.join(str(i + 1) for i in pending)}"))
+        need_rapid = [i for i in pending
+                      if not (doc.pages[i].engine_texts or {}).get("rapidocr")]
         self._release_unused_memory()
-        rapid = self._rapidocr_candidates(pdf, pending)
+        rapid = self._rapidocr_candidates(pdf, need_rapid) if need_rapid else {}
         self._release_unused_memory()
-        ocr = self._ocrmypdf_candidates(pdf, pending)
+        ocr_pages = [i for i in pending if ocr_all or doc.pages[i].source == "none"
+                     or self._is_poor(doc.pages[i])]
+        ocr = self._ocrmypdf_candidates(pdf, ocr_pages) if ocr_pages else {}
         changed = 0
         for index in pending:
-            if self._apply_secondary_page(doc, index, rapid.get(index, ""), ocr.get(index, "")):
+            page = doc.pages[index]
+            if self._record_engine_texts(doc, index, rapid.get(index, ""), ocr.get(index, "")):
                 changed += 1
+            if (ocr_all or page.source == "none" or self._is_poor(page)) \
+                    and page.page not in doc.rechecked_pages:
+                doc.rechecked_pages.append(page.page)
         self._emit("log", level="success" if changed else "warning",
                    stage="ПЕРЕПРОВЕРА OCR",
-                   message=(f"{doc.name}: проверено слабых страниц {len(pending)}, "
-                            f"улучшено {changed}"))
+                   message=(f"{doc.name}: проверено страниц {len(pending)}, "
+                            f"получено независимых чтений для {changed}"))
         return changed
 
     def recheck_pages(self, doc: ExtractedDoc, data: bytes, pages: List[int],
@@ -639,14 +717,16 @@ class TextExtractor:
                 pending.append(index)
         if not pending:
             return False
-        before = len(doc.secondary_changed_pages)
+        before = sum(len(values) for page in doc.pages
+                     for values in (page.engine_texts or {}).values())
+        before_changed = len(doc.secondary_changed_pages)
         previous = self._progress
         if progress is not None:
             self._progress = progress
         try:
             if data[:4] == b"%PDF" and pymupdf:
                 pdf = pymupdf.open(stream=data, filetype="pdf")
-                self._recheck_pdf_pages(doc, pdf, pending)
+                self._recheck_pdf_pages(doc, pdf, pending, ocr_all=True)
                 pdf.close()
             elif data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
                 self._recheck_image_pages(doc, data, pending)
@@ -654,15 +734,22 @@ class TextExtractor:
             log.warning("Повторная OCR-проверка: %s: %s", type(exc).__name__, exc)
         finally:
             self._progress = previous
-        return len(doc.secondary_changed_pages) > before
+        after = sum(len(values) for page in doc.pages
+                    for values in (page.engine_texts or {}).values())
+        return after > before or len(doc.secondary_changed_pages) > before_changed
 
     def _recheck_image_pages(self, doc: ExtractedDoc, data: bytes, page_indices: List[int]):
         if page_indices != [0]:
             return
         if not self._rapidocr_fallback_enabled():
             return
+        page = doc.pages[0]
+        if page.source == "text_layer":
+            return
         exe = self._rapidocr_executable()
-        if not exe:
+        if (page.engine_texts or {}).get("rapidocr"):
+            if page.page not in doc.rechecked_pages:
+                doc.rechecked_pages.append(page.page)
             return
         try:
             with tempfile.TemporaryDirectory(prefix="preop-rapidocr-") as tmp:
@@ -674,8 +761,9 @@ class TextExtractor:
                 image_path = os.path.join(tmp, "page-1.png")
                 image = Image.open(_io.BytesIO(data)).convert("RGB")
                 image.save(image_path, format="PNG")
-                text = self._rapidocr_text_from_file(exe, image_path, tmp, env)
-            self._apply_secondary_page(doc, 0, text, "")
+                self._limit_rapidocr_image(image_path)
+                text = self._rapidocr_read_page(exe, image_path, tmp, env)
+            self._record_engine_texts(doc, 0, rapid_text=text, mark_rechecked=True)
         except Exception as exc:
             log.warning("RapidOCR fallback для изображения: %s: %s", type(exc).__name__, exc)
 
@@ -692,6 +780,7 @@ class TextExtractor:
             conf = (f", уверенность {pt.confidence:.0f}%" if pt.confidence is not None else "")
             self._emit("log", level="success", stage="OCR TESSERACT",
                        message=f"{name}: изображение распознано{conf}")
+            self._recheck_image_pages(doc, data, [0])
         else:
             doc.error = "Не удалось распознать изображение"
             self._emit("log", level="warning", stage="OCR TESSERACT",
