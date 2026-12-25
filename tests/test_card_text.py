@@ -1,0 +1,163 @@
+# -*- coding: utf-8 -*-
+"""python tests/test_card_text.py (без файлов пациентов)."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preop_check"))
+from orchestrator import Orchestrator
+from settings import Settings
+from text_extractor import ExtractedDoc, PageText
+
+DT = "\nДата взятия материала: 19.12.2026\n"
+TER = "Прием (осмотр, консультация) врача-терапевта первичный\nДата осмотра: 22.12.2026\n"
+GYN = "Прием (осмотр, консультация) врача-акушера-гинеколога\nДата осмотра: 21.12.2026\n"
+
+
+def run(files, rapid=None, **kw):
+    return o_run(files, {}, rapid, **kw)
+
+
+def o_run(files, keep, rapid=None, **kw):
+    o = Orchestrator(Settings(storage_dir=tempfile.mkdtemp()))
+
+    def extract(name, data):
+        kind, text = files[name]
+        ocr = kind == "ocr"
+        return ExtractedDoc(name, [PageText(1, text, kind, 90 if ocr else None, alt_text=text if ocr else None,
+                                            engine_texts={"rapidocr": [rapid]} if rapid else {})])
+    o.extractor.extract = extract
+    kw.setdefault("surgery_date_str", "24.12.2026")
+    res = o.process([{"name": n, "content": "QQ=="} for n in files], **kw)
+    keep["report"], r = res["report_markdown"], res["card_text"]
+    return r["text"], "\n".join(r["checks"])
+
+
+def audit(files, name, **kw):
+    """Строка таблицы аудита: колонки даты, срока и значений."""
+    keep = {}
+    o_run(files, keep, **kw)
+    row = next(l for l in keep["report"].splitlines() if l.startswith("| ") and f"| {name}" in l)
+    return [c.strip() for c in row.split("|")][5:8]
+
+
+def line(text, start):
+    return next(l for l in text.splitlines() if l.startswith(start))
+
+
+class CardTextTests(unittest.TestCase):
+    def test_missing_is_marked_and_ordered(self):
+        t, _ = run({"c.pdf": ("text_layer", "Коагулограмма" + DT + "АЧТВ 27 сек 25-37\nФибриноген 3 г/л 2-4\nМНО 1,0 0,8-1,2")})
+        self.assertIn("ПТИ - НЕ ПРЕДСТАВЛЕН", line(t, "- Коагулограмма"))
+        self.assertIn("(норма 2–4)", line(t, "- Коагулограмма"))
+        self.assertIn("ОАК", line(t, "- ОАК"))
+        self.assertIn("Коагулограмма: ПТИ", t.split("Назначения:")[1])
+
+    def test_newest_blank_wins(self):
+        oak = "Общий анализ крови\nДата взятия материала: %s\nГемоглобин %s г/л 117-155"
+        t, _ = run({"a.pdf": ("text_layer", oak % ("03.12.2026", 144)), "b.pdf": ("text_layer", oak % ("19.12.2026", 131))})
+        self.assertIn("19.12.2026: Гемоглобин 131", line(t, "- ОАК"))
+        self.assertNotIn("144", line(t, "- ОАК"))
+
+    def test_audit_uses_latest_blank(self):
+        full = "Электролиты крови\nДата взятия материала: %s\nКалий %s ммоль/л 3,5-5,1\nНатрий %s ммоль/л 136-145"
+        f = {"a.pdf": ("text_layer", full % ("03.12.2026", "4,9", 140)), "b.pdf": ("text_layer", full % ("19.12.2026", "4,2", 138))}
+        when, status, vals = audit(f, "Электролиты")
+        self.assertEqual(when, "19.12.2026")
+        self.assertTrue(status.startswith("Действует (5/14"), status)
+        self.assertIn("4.2", vals.replace(",", "."))
+        self.assertNotIn("4.9", vals.replace(",", "."))
+        self.assertNotIn("повторить", run(f)[0])
+
+    def test_latest_unsure_value_beats_older_confirmed(self):
+        full = "Электролиты крови\nДата взятия материала: %s\nКалий %s ммоль/л 3,5-5,1\nНатрий 140 ммоль/л 136-145"
+        f = {"a.pdf": ("text_layer", full % ("03.12.2026", "4,9")), "b.pdf": ("ocr", full % ("19.12.2026", "4,2"))}
+        self.assertNotIn("4.9", audit(f, "Электролиты")[2].replace(",", "."))
+        self.assertIn("Калий 4,2 ммоль/л (норма 3,5–5,1) [СВЕРИТЬ]", run(f)[0])
+
+    def test_old_component_is_not_hidden_by_new_date(self):
+        f = {"a.pdf": ("text_layer", "Электролиты крови\nДата взятия материала: 03.12.2026\nНатрий 140 ммоль/л 136-145"),
+             "b.pdf": ("text_layer", "Электролиты крови\nДата взятия материала: 19.12.2026\nКалий 4,2 ммоль/л 3,5-5,1")}
+        when, status, _ = audit(f, "Электролиты")
+        self.assertEqual(when, "19.12.2026")
+        self.assertIn("Просрочено частично: натрий от 03.12.2026 (21 дн > 14)", status)
+
+    def test_old_infection_marker_is_not_hidden(self):
+        f = {"a.pdf": ("text_layer", "Анализ крови на ВИЧ\nДата взятия материала: 20.09.2026\nАнтитела к ВИЧ не обнаружено"),
+             "b.pdf": ("text_layer", "Анализ крови: гепатит\nДата взятия материала: 15.10.2026\nHBsAg не обнаружено\nAnti-HCV не обнаружено")}
+        when, status, _ = audit(f, "Антитела к гепатиту")
+        self.assertEqual(when, "15.10.2026")
+        self.assertIn("Просрочено частично: ВИЧ от 20.09.2026", status)
+
+    def test_expired_is_ordered_again(self):
+        t, _ = run({"a.pdf": ("text_layer", "ЭЛЕКТРОКАРДИОГРАФИЯ\nДата исследования: 01.12.2026\nЗаключение: Ритм синусовый.")})
+        self.assertIn("ЭКГ: повторить", t.split("Назначения:")[1])
+
+    def test_ocr_value_without_second_engine(self):
+        t, _ = run({"a.pdf": ("ocr", "Общий анализ крови" + DT + "Гемоглобин 131 г/л 117-155")})
+        self.assertIn("[СВЕРИТЬ]", line(t, "- ОАК"))
+
+    def test_urine(self):
+        base = "Общий анализ мочи" + DT + "Глюкоза отрицательно\nЛейкоциты отрицательно\nЭритроциты 1 <2\n"
+        t, _ = run({"a.pdf": ("text_layer", base + "Белок отрицательно")})
+        self.assertTrue(line(t, "- ОАМ").endswith("без патологии"))
+        t, _ = run({"a.pdf": ("text_layer", base + "Белок положительно")})
+        self.assertIn("выявлено: белок", line(t, "- ОАМ"))
+        t, _ = run({"a.pdf": ("text_layer", base)})
+        self.assertNotIn("без патологии", line(t, "- ОАМ"))
+
+    def test_infections(self):
+        inf = "Анализ крови: гепатит, ВИЧ" + DT + "HBsAg не обнаружено\nAnti-HCV %s\nАнтитела к ВИЧ не обнаружено"
+        t, _ = run({"a.pdf": ("text_layer", inf % "не обнаружено")})
+        self.assertIn("- ВИЧ, Гепатит В, Гепатит С от 19.12.2026: не обнаружены", t)
+        self.assertIn("- RW: НЕ ПРЕДСТАВЛЕН", t)
+        t, c = run({"a.pdf": ("text_layer", inf % "ОБНАРУЖЕНО")})
+        self.assertIn("ОБНАРУЖЕНЫ [СВЕРИТЬ]", line(t, "- Гепатит С"))
+        self.assertIn("обязательно сверить", c)
+
+    def test_infection_scan_needs_two_engines(self):
+        s = "Анализ крови на ВИЧ" + DT + "Антитела к ВИЧ не обнаружено"
+        self.assertIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)})[0], "- ВИЧ"))
+        self.assertNotIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)}, rapid=s)[0], "- ВИЧ"))
+
+    def test_hiv_in_anamnesis_is_not_a_result(self):
+        t, _ = run({"a.pdf": ("text_layer", TER + "АНАМНЕЗ ЖИЗНИ: ВИЧ, гепатит В отрицательно")})
+        self.assertIn("- ВИЧ: НЕ ПРЕДСТАВЛЕН", t)
+
+    def test_unread_file_is_not_missing(self):
+        t, _ = run({"Рентген ОГК.pdf": ("ocr", "нечитаемо")}, direction="гинекология")
+        self.assertIn("[ВНЕСТИ ВРУЧНУЮ]", line(t, "- Рентгенография"))
+        self.assertNotIn("грудной клетки", t.split("Назначения:")[1])
+
+    def test_allergy_silence_and_conflict(self):
+        t, _ = run({"a.pdf": ("text_layer", TER + "Диагноз: Здорова")})
+        self.assertIn("Аллергоанамнез: НЕ УКАЗАНО", t)
+        t, _ = run({"a.pdf": ("text_layer", TER + "Аллергоанамнез: не отягощен"),
+                    "b.pdf": ("text_layer", GYN + "Аллергоанамнез: отек Квинке на лидокаин")})
+        self.assertIn("ПРОТИВОРЕЧИЕ", line(t, "Аллергоанамнез"))
+        self.assertIn("лидокаин", line(t, "Аллергоанамнез"))
+
+    def test_operation_diagnosis_first(self):
+        f = {"a.pdf": ("text_layer", TER + "Диагноз: Гипертоническая болезнь"),
+             "b.pdf": ("text_layer", GYN + "Диагноз: Миома матки")}
+        t, c = run(f, direction="гинекология")
+        self.assertIn("Диагноз: Миома матки.\nСопутствующие: Гипертоническая болезнь.", t)
+        self.assertIn("«Гипертоническая», но патология «ИБС/АГ/ХСН» не выбрана", c)
+        self.assertIn("ЭКГ: НЕ ПРЕДСТАВЛЕНА", t)
+        self.assertIn("Диагноз: Полип эндометрия.", run(f, diagnosis="Полип эндометрия")[0])
+
+    def test_therapist_does_not_set_operation_diagnosis(self):
+        self.assertIn("[УКАЖИТЕ ДИАГНОЗ]", run({"a.pdf": ("text_layer", TER + "Диагноз: ОРВИ в анамнезе")})[0])
+
+    def test_denied_disease_is_not_suggested(self):
+        _, c = run({"a.pdf": ("text_layer", TER + "Хронические заболевания: Сахарный диабет отрицает")})
+        self.assertNotIn("диабет", c.lower())
+
+    def test_no_name_in_text(self):
+        t, _ = run({"a.pdf": ("text_layer", TER + "Ф.И.О. Иванова Анна Петровна\nПол: Жен\nДиагноз: Миома")})
+        self.assertNotIn("Иванова", t)
+
+
+if __name__ == "__main__":
+    unittest.main()

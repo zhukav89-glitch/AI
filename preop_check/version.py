@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-VERSION = "1.22"
+VERSION = "1.24"
 _DIR = Path(__file__).resolve().parent
 
 
@@ -23,7 +23,9 @@ def install_check() -> dict:
         p = _DIR / name
         if not p.exists():
             missing.append(name)
-        elif hashlib.sha256(p.read_bytes()).hexdigest() != digest:
+        # Контрольные суммы считаются по каноническому LF независимо от
+        # настроек Git autocrlf на машине разработчика или сервера.
+        elif hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
             changed.append(name)
     return {"ok": not changed and not missing, "build": manifest["version"],
             "changed_files": changed, "missing_files": missing}

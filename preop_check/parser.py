@@ -191,7 +191,7 @@ URINE_ANALYTES: Dict[str, Dict] = {
 }
 # OCR часто печатает «Не» латиницей («He обнаружено») и путает «о» с «с»/«0»
 # («He сбнаружено»); слово бывает обрезано краем ячейки («Не обнаруж»).
-QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р\w{0,3}ж\w*|отриц\w*\.?|отр\.?(?=\s|$)|"
+QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р(?:\w{0,3}ж\w*|\b)|отриц\w*\.?|отр\.?(?=\s|$)|"
                             r"[оo]бнаружен[оы]?|положительн(?:о|ый|ая)|следы|норм(?:а|\.)?(?=\s|$|[.,;|])|"
                             r"negative|positive)", re.I)
 NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр", "negative", "неопред", "норм")
@@ -204,7 +204,7 @@ def _canon_qual(q: str) -> str:
         return "отрицательно"
     if ql.startswith("норм"):
         return "норма"
-    if re.match(r"[нh][еe]\s*[оoсc0]б\w{1,3}р\w{0,3}ж", ql):
+    if re.match(r"[нh][еe]\s*[оoсc0]б\w{1,3}р(?:\w{0,3}ж|\b)", ql):
         return "не обнаружено"
     if ql.startswith(("обнаруж", "oбнаруж")):
         return "обнаружено"
@@ -697,7 +697,8 @@ class DocumentParser:
         "stool": r"скрытую\s+кровь|кал\s+на\s+скрыт",
         "grp":  r"группа крови",
         "ekg":  r"электрокардиограф|электрокардио\w{0,3}р[ао]м|(?<!эхо)(?<!эхо-)кардиограмм|\bэкг\b",
-        "flg":  r"флюорограф|рентгенологическ\w*\s+исследован",
+        "flg":  r"флюорограф|рентгенологическ\w*\s+исследован|рентгеногр\w*[^\n]{0,30}(?:грудн|огк)|"
+                r"(?:мскт|\bкт\b|томограф\w*)[^\n]{0,40}(?:грудн|огк)",
         "egds": r"фгдс|гастроскоп|эзофагогастродуоденоскопия",
         "echo": r"эхокардиограф",
         "psa":  r"простат-специф|\bпса\b",
@@ -902,7 +903,9 @@ class DocumentParser:
 
     def _parse_lines_raw(self, text: Optional[str], dictionary: Dict, fname: str, page: int) -> Dict[str, Finding]:
         found: Dict[str, Finding] = {}
-        lines = [l.strip() for l in (text or "").splitlines()]
+        # «134*»: звездочкой лаборатория отмечает отклонение; «10*9/л» не трогаем
+        lines = [re.sub(r"(?<=\d)\*+(?=\s|$|[|\]])(?!\s*(?:9|12)\s*/)", "", l).strip()
+                 for l in (text or "").splitlines()]
         lines = [l for l in lines if l]
         for i, line in enumerate(lines):
             for analyte, spec in dictionary.items():

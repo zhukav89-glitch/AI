@@ -1,0 +1,209 @@
+# -*- coding: utf-8 -*-
+"""Агент-контролер распознавания: насколько можно доверять значениям OCR.
+
+Работает локально, без LLM и внешних вызовов. Значения НЕ исправляет и не
+подставляет: только выносит вердикт и называет причину.
+
+ПОДТВЕРЖДЕНО - одинаковое значение дали два РАЗНЫХ движка, и оно проходит проверки.
+ПРОВЕРИТЬ    - движки расходятся, прочитал только один, или есть подозрение.
+ОШИБКА       - текст вместо числа, невозможное значение, значение не прочитано.
+
+OCRmyPDF по умолчанию использует Tesseract, поэтому вместе они дают один голос.
+Выход за референс ошибкой распознавания НЕ считается: это может быть патология.
+"""
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional
+
+from parser import ANALYTES, URINE_ANALYTES, DocumentParser, Finding, _is_negative
+
+OK, CHECK, ERROR = "ПОДТВЕРЖДЕНО", "ПРОВЕРИТЬ", "ОШИБКА"
+
+# Если OCRmyPDF запущен с --ocr-engine rapidocr, укажите здесь "rapidocr".
+ENGINE_FAMILY = {"tesseract": "tesseract", "ocrmypdf": "tesseract", "rapidocr": "rapidocr"}
+
+
+# Только эти показатели крови могут быть напечатаны в процентах.
+PERCENT_OK = {"гематокрит", "пти", "антитромбин", "гликир_гемоглобин"}
+
+
+@dataclass
+class Verdict:
+    analyte: str
+    page: int
+    status: str
+    reasons: List[str] = field(default_factory=list)
+    values: Dict[str, str] = field(default_factory=dict)   # движок -> что прочитал
+    file: str = ""
+    in_report: bool = True      # False: основной разбор показатель не нашел
+
+
+def _key(f: Finding):
+    if f.range_value:
+        return "r", tuple(f.range_value)
+    if f.qualitative:
+        return "q", _is_negative(f.qualitative)
+    return ("n", round(f.value, 6)) if f.value is not None else None
+
+
+def _shown(f: Finding) -> str:
+    return f.value_raw or f.qualitative or "не прочитано"
+
+
+def _garbled(f: Finding, spec: Dict) -> Optional[str]:
+    """«1О5», «l4,2»: буквы внутри числа сразу после названия показателя."""
+    if f.value is not None or f.qualitative:
+        return None
+    m = re.search(spec["rx"], f.raw_name, re.I)
+    for tok in (f.raw_name[m.end():].split() if m else [])[:3]:
+        tok = tok.strip("|:;()[]")
+        if re.fullmatch(r"[\w.,]{2,8}", tok) and re.search(r"\d", tok) and re.search(r"[^\W\d_]", tok):
+            return tok
+    return None
+
+
+def _problems(f: Finding, spec: Dict, numeric_only: bool) -> List[str]:
+    bad = _garbled(f, spec)
+    if bad:
+        return [f"буквы внутри числа: «{bad}»"]
+    if numeric_only and f.qualitative:
+        return [f"текст вместо числа: «{f.qualitative}»"]
+    if f.value is None and not f.qualitative:
+        return ["значение не прочитано"]
+    raw = (f.value_raw or "").strip()
+    if re.fullmatch(r"-?0\d+", raw):
+        return [f"потерян десятичный знак: «{raw}»"]
+    if f.value is not None and not f.range_value:
+        lo, hi = spec["plaus"]
+        if not lo <= f.value <= hi:
+            return [f"невозможное значение {raw} (допустимо {lo:g}–{hi:g})"]
+    return []
+
+
+def _maybe_lost_comma(f: Finding) -> bool:
+    """Целое число при референсе с десятыми, в 10+ раз выше границы (1,5 -> 15)."""
+    decs = [float(x.replace(",", ".")) for x in re.findall(r"\d+[.,]\d+", str(f.ref_raw or ""))]
+    return bool(f.value is not None and f.value_raw and not re.search(r"[.,]\d", f.value_raw)
+                and decs and max(decs) > 0 and f.value > 10 * max(decs))
+
+
+def _norm_unit(u: Optional[str]) -> str:
+    return re.sub(r"[\s.]", "", (u or "").lower())
+
+
+def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
+               fname: str = "", page: int = 1) -> Dict[str, Verdict]:
+    """readings: {"tesseract": [текст, ...], "rapidocr": [текст], "ocrmypdf": [текст]}."""
+    parser, families, shown = DocumentParser(), {}, {}
+    for engine, texts in readings.items():
+        if engine not in ENGINE_FAMILY:
+            raise ValueError(f"Неизвестный OCR-движок: {engine}; добавьте его в ENGINE_FAMILY")
+        for t in texts:
+            if not t:
+                continue
+            for a, f in parser._parse_lines(t, dictionary, fname, page).items():
+                families.setdefault(a, {}).setdefault(ENGINE_FAMILY[engine], []).append(f)
+                seen = shown.setdefault(a, {}).setdefault(engine, [])
+                if _shown(f) not in seen:
+                    seen.append(_shown(f))
+    out = {}
+    for a, fams in families.items():
+        spec, numeric_only = dictionary[a], not a.startswith("моча:")
+        votes, reasons, errors = {}, [], []
+        for fam, cands in fams.items():
+            f = parser._merge_readings(cands, spec["plaus"])
+            p = _problems(f, spec, numeric_only)
+            if p:
+                errors += [f"{fam}: {x}" for x in p]
+                continue
+            votes[fam] = f
+            if len({_key(c) for c in cands if _key(c)}) > 1 and f.readings < 2:
+                reasons.append(f"{fam}: собственные чтения расходятся")
+        fs = list(votes.values())
+        if not fs:
+            status = ERROR
+        else:
+            if len(fs) < 2:
+                reasons.append(f"значение дал только {next(iter(votes))}, независимого подтверждения нет")
+            elif len({_key(f) for f in fs}) > 1:
+                reasons.append("движки расходятся: " + " / ".join(f"{k} {_shown(f)}" for k, f in votes.items()))
+            if len({_norm_unit(f.unit) for f in fs if f.unit}) > 1:
+                reasons.append("разные единицы: " + " / ".join(str(f.unit) for f in fs))
+            if numeric_only and a not in PERCENT_OK and any(_norm_unit(f.unit) == "%" for f in fs):
+                reasons.append("единица «%» невозможна для этого показателя")
+            if any(_maybe_lost_comma(f) for f in fs):
+                reasons.append("возможна потеря запятой: " + _shown(fs[0]))
+            status = CHECK if reasons or errors else OK
+        out[a] = Verdict(a, page, status, reasons + errors,
+                         {e: " | ".join(v) for e, v in shown[a].items()}, fname)
+        out[a]._vote = _key(fs[0]) if status == OK else None
+    return out
+
+
+def judge_case(docs: list, extracted: dict) -> List[Verdict]:
+    """Вызывать ПОСЛЕ validate_finding. Обновляет Finding.recognition."""
+    result, by_page = [], {}
+    for d in docs:
+        for f in d.findings:
+            if f.source_kind == "ocr":
+                by_page.setdefault((d.name, f.source_page), []).append(f)
+    for (name, num), findings in by_page.items():
+        page = next((p for p in extracted[name].pages if p.page == num), None)
+        if page is None:
+            continue
+        readings = {"tesseract": [t for t in (page.table_text, page.text, page.alt_text, page.alt2_text) if t]}
+        readings.update(getattr(page, "engine_texts", None) or {})
+        verdicts = {}
+        for urine, dic in ((False, ANALYTES), (True, URINE_ANALYTES)):
+            if any(f.analyte.startswith("моча:") == urine for f in findings):
+                verdicts.update(judge_page(readings, dic, name, num))
+        for f in findings:
+            v = verdicts.get(f.analyte) or Verdict(f.analyte, num, CHECK, ["нет данных для сверки"], {}, name)
+            if v.status == OK and v._vote != _key(f):
+                v.status = CHECK
+                v.reasons.append(f"в отчете {_shown(f)}, движки прочитали другое")
+            if f.recognition.startswith("Не распознано"):
+                v.status = ERROR
+                if v.values.get("rapidocr"):
+                    f.recognition += f"; RapidOCR прочитал: {v.values['rapidocr']}"
+            elif v.status == OK:
+                f.recognition = "Подтверждено двумя независимыми OCR"
+            else:
+                f.recognition = "Проверить (" + "; ".join(v.reasons) + ")"
+            if f.conversion and "пересчет единиц" not in f.recognition:
+                f.recognition += f" (пересчет единиц: {f.conversion})"
+            result.append(v)
+        known = {f.analyte for d in docs if d.name == name for f in d.findings}
+        for a, v in verdicts.items():
+            if a not in known:
+                v.in_report, v.status = False, CHECK if v.status == OK else v.status
+                v.reasons.insert(0, "основной разбор показатель не нашел")
+                result.append(v)
+    return result
+
+
+def summary(verdicts: List[Verdict]) -> Dict:
+    n = {s: sum(v.status == s for v in verdicts) for s in (OK, CHECK, ERROR)}
+    total = len(verdicts)
+    return {"total": total, "confirmed": n[OK], "check": n[CHECK], "error": n[ERROR],
+            "confirmed_percent": round(100 * n[OK] / total) if total else None,
+            "items": [asdict(v) for v in verdicts]}
+
+
+def report_section(verdicts: List[Verdict]) -> str:
+    s = summary(verdicts)
+    if not s["total"]:
+        return ""
+    L = ["", "## Достоверность распознавания", "",
+         f"Подтверждено двумя независимыми OCR: {s['confirmed']} из {s['total']} ({s['confirmed_percent']}%). "
+         f"Проверить: {s['check']}. Ошибка чтения: {s['error']}.", "",
+         "Это доля подтвержденных значений, а не вероятность того, что отчет верен.", "",
+         "| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | Вердикт | Причина |",
+         "|---|---|---|---|---|---|---|"]
+    order = {ERROR: 0, CHECK: 1, OK: 2}
+    for v in sorted(verdicts, key=lambda x: order[x.status]):
+        cells = [f"{v.file}, {v.page}", v.analyte] + \
+                [v.values.get(e, "—") for e in ("tesseract", "rapidocr", "ocrmypdf")] + \
+                [v.status, "; ".join(v.reasons) or "—"]
+        L.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+    return "\n".join(L) + "\n"
