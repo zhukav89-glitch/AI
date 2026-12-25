@@ -113,12 +113,15 @@ class TextExtractor:
         self._min_accept_confidence: Optional[float] = None
         self._rapidocr_inprocess_ok: Optional[bool] = None
         self._rapidocr_worker = None
+        self._rapidocr_temp_home: Optional[str] = None
         self._rapidocr_worker_disabled = False
         self.reset_stats()
         if pytesseract and settings and settings.tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
 
     def reset_stats(self) -> None:
+        """Сбросить счётчики и разрешить повторную проверку движков на новом задании."""
+        self._rapidocr_inprocess_ok = None
         self._rapidocr_worker_disabled = False
         self.stats = {
             "rapidocr_seconds": 0.0,
@@ -460,10 +463,15 @@ class TextExtractor:
         if cache_dir:
             home = os.path.join(cache_dir, "rapidocr-home")
         else:
-            home = os.path.join(tempfile.gettempdir(), "preop-rapidocr-home")
+            if not self._rapidocr_temp_home:
+                self._rapidocr_temp_home = tempfile.mkdtemp(prefix="preop-rapidocr-home-")
+            home = self._rapidocr_temp_home
         cache_home = os.path.join(home, "cache")
         try:
             os.makedirs(cache_home, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(home, 0o700)
+                os.chmod(cache_home, 0o700)
         except OSError as exc:
             log.warning("RapidOCR: не удалось создать кэш моделей %s: %s", cache_home, exc)
         env["HOME"] = home
@@ -481,7 +489,7 @@ class TextExtractor:
         try:
             proc = subprocess.Popen(
                 self._rapidocr_worker_command(exe),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
             )
         except Exception as exc:
@@ -527,6 +535,15 @@ class TextExtractor:
     def close(self) -> None:
         """Освободить процесс RapidOCR после завершения обработки задания."""
         self._stop_rapidocr_worker()
+        if self._rapidocr_temp_home:
+            shutil.rmtree(self._rapidocr_temp_home, ignore_errors=True)
+            self._rapidocr_temp_home = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _rapidocr_worker_read(self, exe: str, image_path: str, env: dict) -> Optional[str]:
         if self._rapidocr_worker_disabled:
@@ -589,7 +606,6 @@ class TextExtractor:
                 self._rapidocr_inprocess_ok = False
                 log.debug("RapidOCR rapid_reader недоступен: %s", exc)
             except Exception as exc:
-                self._rapidocr_inprocess_ok = False
                 log.warning("RapidOCR rapid_reader, %s: %s: %s",
                             os.path.basename(image_path), type(exc).__name__, exc)
         if exe:

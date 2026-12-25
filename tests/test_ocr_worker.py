@@ -154,6 +154,22 @@ class RapidOcrWorkerTests(unittest.TestCase):
         cli.assert_called_once()
         self.assertEqual(ex.stats["rapidocr_cli_pages"], 1)
 
+    def test_prune_keeps_rapidocr_model_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / ".ocr-cache"
+            model = cache / "rapidocr-home" / "cache" / "model.onnx"
+            model.parent.mkdir(parents=True)
+            model.write_bytes(b"model weights")
+            old_text_cache = cache / "old.json"
+            old_text_cache.write_text("{}", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "deploy" / "preop-prune-uploads"),
+                 "--storage", tmp],
+                capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(model.is_file())
+            self.assertFalse(old_text_cache.exists())
+
     def test_orchestrator_closes_worker_and_returns_timings(self):
         orch = Orchestrator(Settings(storage_dir=tempfile.mkdtemp()))
         closed = []
