@@ -157,6 +157,7 @@ h2{font-size:17px;margin:0}
 <div class="wrap">
   <div class="topbar">
     <a class="back" href="/">← К проверке обследования</a>
+    __ADMIN_NAV__
     <span>Вы вошли как <strong>__DISPLAY_NAME__</strong> (<span>@__USERNAME__</span>)</span>
     <button type="button" id="logout">Выйти</button>
   </div>
@@ -165,6 +166,7 @@ h2{font-size:17px;margin:0}
   <section class="panel profile">
     <div><span>Логин</span><strong>@__USERNAME__</strong></div>
     <div><span>Имя</span><strong>__DISPLAY_NAME__</strong></div>
+    <div><span>Роль</span><strong>__ROLE_LABEL__</strong></div>
     <div><span>Дата регистрации</span><strong><time data-utc="__CREATED_AT__">__CREATED_AT__</time></strong></div>
   </section>
   <section class="panel">
@@ -247,9 +249,10 @@ h2{font-size:17px;margin:0}
     if (value.includes('НЕПОЛНОЕ')) return 'badge warn';
     return 'badge';
   }
+  const canReadAll = __CAN_READ_ALL__;
   async function loadHistory() {
     $('historyMsg').textContent = 'Загрузка…';
-    const response = await fetch('/api/history', {headers: authHeaders({'Accept': 'application/json'})});
+    const response = await fetch('/api/history' + (canReadAll ? '?scope=all' : ''), {headers: authHeaders({'Accept': 'application/json'})});
     if (response.status === 401) { window.location.assign('/'); return; }
     const data = await response.json();
     if (!response.ok || !data.success) throw new Error(data.error || 'Не удалось загрузить историю');
@@ -273,6 +276,7 @@ h2{font-size:17px;margin:0}
           '<span class="' + badgeClass(item.status) + '">' + esc(item.status || '—') + '</span>' +
         '</div>' +
         '<div class="history-fields">' +
+          (canReadAll ? '<span><b>Пользователь:</b> ' + esc(item.username || '—') + '</span>' : '') +
           '<span><b>Направление:</b> ' + esc(item.direction || '—') + '</span>' +
           '<span><b>Операция:</b> ' + esc(item.operation || '—') + '</span>' +
           '<span><b>Дата операции:</b> ' + esc(item.surgery_date || '—') + '</span>' +
@@ -397,6 +401,11 @@ h2{font-size:17px;margin:0}
   if (back) back.onclick = async (event) => {
     event.preventDefault();
     if (!(await openAuthenticatedPage('/'))) window.location.assign('/');
+  };
+  const adminLink = document.getElementById('adminLink');
+  if (adminLink) adminLink.onclick = async (event) => {
+    event.preventDefault();
+    if (!(await openAuthenticatedPage('/admin'))) window.location.assign('/');
   };
   formatUtcElements(document);
   loadHistory().catch((error) => { $('historyMsg').textContent = 'Ошибка: ' + error.message; });

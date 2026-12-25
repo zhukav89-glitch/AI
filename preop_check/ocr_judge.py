@@ -20,7 +20,16 @@ from parser import ANALYTES, URINE_ANALYTES, DocumentParser, Finding, _is_negati
 OK, CHECK, ERROR = "ПОДТВЕРЖДЕНО", "ПРОВЕРИТЬ", "ОШИБКА"
 
 # Если OCRmyPDF запущен с --ocr-engine rapidocr, укажите здесь "rapidocr".
-ENGINE_FAMILY = {"tesseract": "tesseract", "ocrmypdf": "tesseract", "rapidocr": "rapidocr"}
+ENGINE_FAMILY = {
+    "tesseract": "tesseract",
+    "ocrmypdf": "tesseract",
+    "rapidocr": "rapidocr",
+    "paddleocr": "paddleocr",
+    "vlm": "vlm",
+}
+# VLM — совещательный читатель: может привлечь внимание к расхождению,
+# но не является независимым детерминированным OCR и сам по себе не подтверждает.
+ADVISORY_FAMILIES = {"vlm"}
 
 
 # Только эти показатели крови могут быть напечатаны в процентах.
@@ -93,7 +102,7 @@ def _norm_unit(u: Optional[str]) -> str:
 
 def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
                fname: str = "", page: int = 1) -> Dict[str, Verdict]:
-    """readings: {"tesseract": [текст, ...], "rapidocr": [текст], "ocrmypdf": [текст]}."""
+    """readings: тексты движков; независимые OCR подтверждают, VLM только советует."""
     parser, families, shown = DocumentParser(), {}, {}
     for engine, texts in readings.items():
         if engine not in ENGINE_FAMILY:
@@ -109,10 +118,14 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
     out = {}
     for a, fams in families.items():
         spec, numeric_only = dictionary[a], not a.startswith("моча:")
-        votes, reasons, errors = {}, [], []
+        votes, advisory, reasons, errors = {}, {}, [], []
         for fam, cands in fams.items():
             f = parser._merge_readings(cands, spec["plaus"])
             p = _problems(f, spec, numeric_only)
+            if fam in ADVISORY_FAMILIES:
+                if not p:
+                    advisory[fam] = f
+                continue
             if p:
                 errors += [f"{fam}: {x}" for x in p]
                 continue
@@ -120,9 +133,8 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
             if len({_key(c) for c in cands if _key(c)}) > 1 and f.readings < 2:
                 reasons.append(f"{fam}: собственные чтения расходятся")
         fs = list(votes.values())
-        if not fs:
-            status = ERROR
-        else:
+        message = []
+        if fs:
             if len(fs) < 2:
                 reasons.append(f"значение дал только {next(iter(votes))}, независимого подтверждения нет")
             elif len({_key(f) for f in fs}) > 1:
@@ -133,8 +145,22 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
                 reasons.append("единица «%» невозможна для этого показателя")
             if any(_maybe_lost_comma(f) for f in fs):
                 reasons.append("возможна потеря запятой: " + _shown(fs[0]))
-            status = CHECK if reasons or errors else OK
-        out[a] = Verdict(a, page, status, reasons + errors,
+            for fam, vlm_finding in advisory.items():
+                if _key(vlm_finding) != _key(fs[0]):
+                    reasons.append(f"{fam}: видит другое — {_shown(vlm_finding)}")
+                if (_norm_unit(vlm_finding.unit) and _norm_unit(fs[0].unit)
+                        and _norm_unit(vlm_finding.unit) != _norm_unit(fs[0].unit)):
+                    reasons.append(f"{fam}: другие единицы — {vlm_finding.unit}")
+            status = CHECK if reasons else OK
+            message = reasons + (errors if status != OK else [])
+        elif advisory:
+            status = CHECK
+            reasons.append("значение прочитал только VLM-аудитор; требуется независимое подтверждение")
+            message = reasons + errors
+        else:
+            status = ERROR
+            message = reasons + errors
+        out[a] = Verdict(a, page, status, message,
                          {e: " | ".join(v) for e, v in shown[a].items()}, fname)
         out[a]._vote = _key(fs[0]) if status == OK else None
     return out
@@ -198,12 +224,13 @@ def report_section(verdicts: List[Verdict]) -> str:
          f"Подтверждено двумя независимыми OCR: {s['confirmed']} из {s['total']} ({s['confirmed_percent']}%). "
          f"Проверить: {s['check']}. Ошибка чтения: {s['error']}.", "",
          "Это доля подтвержденных значений, а не вероятность того, что отчет верен.", "",
-         "| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | Вердикт | Причина |",
-         "|---|---|---|---|---|---|---|"]
+         "| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | PaddleOCR | VLM | Вердикт | Причина |",
+         "|---|---|---|---|---|---|---|---|---|"]
     order = {ERROR: 0, CHECK: 1, OK: 2}
     for v in sorted(verdicts, key=lambda x: order[x.status]):
         cells = [f"{v.file}, {v.page}", v.analyte] + \
-                [v.values.get(e, "—") for e in ("tesseract", "rapidocr", "ocrmypdf")] + \
+                [v.values.get(e, "—") for e in
+                 ("tesseract", "rapidocr", "ocrmypdf", "paddleocr", "vlm")] + \
                 [v.status, "; ".join(v.reasons) or "—"]
         L.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
     return "\n".join(L) + "\n"

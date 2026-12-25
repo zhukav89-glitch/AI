@@ -153,10 +153,11 @@ class JobRegistry:
             logging.getLogger("preop.monitoring").exception(
                 "monitor event handling error job=%s", job_id)
 
-    def snapshot(self, job_id: str, username: str) -> Optional[Dict[str, Any]]:
+    def snapshot(self, job_id: str, username: str,
+                 allow_any: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job or job["username"] != username:
+            if not job or (not allow_any and job["username"] != username):
                 return None
             now = time.time()
             end = job["finished_at"] or now

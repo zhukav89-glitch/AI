@@ -21,7 +21,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
+import paddle_reader
 import rapid_reader
+import vlm_reader
 
 log = logging.getLogger("preop.text")
 
@@ -115,6 +117,8 @@ class TextExtractor:
         self._rapidocr_worker = None
         self._rapidocr_temp_home: Optional[str] = None
         self._rapidocr_worker_disabled = False
+        self._paddleocr_unavailable = False
+        self._vlm_unavailable = False
         self.reset_stats()
         if pytesseract and settings and settings.tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
@@ -123,10 +127,16 @@ class TextExtractor:
         """Сбросить счётчики и разрешить повторную проверку движков на новом задании."""
         self._rapidocr_inprocess_ok = None
         self._rapidocr_worker_disabled = False
+        self._paddleocr_unavailable = False
+        self._vlm_unavailable = False
         self.stats = {
             "rapidocr_seconds": 0.0,
+            "paddleocr_seconds": 0.0,
+            "vlm_seconds": 0.0,
             "ocrmypdf_seconds": 0.0,
             "rapidocr_pages": 0,
+            "paddleocr_pages": 0,
+            "vlm_pages": 0,
             "ocrmypdf_pages": 0,
             "rapidocr_worker_starts": 0,
             "rapidocr_worker_pages": 0,
@@ -393,6 +403,14 @@ class TextExtractor:
         return TextExtractor._env_enabled("PREOP_RAPIDOCR_FALLBACK")
 
     @staticmethod
+    def _paddleocr_reader_enabled() -> bool:
+        return TextExtractor._env_enabled("PREOP_PADDLEOCR_READER")
+
+    @staticmethod
+    def _vlm_reader_enabled() -> bool:
+        return TextExtractor._env_enabled("PREOP_VLM_READER") and vlm_reader.is_configured()
+
+    @staticmethod
     def _secondary_text_ok(text: str) -> bool:
         """Грубая проверка, что кандидат второго эшелона вообще является текстом."""
         value = (text or "").strip()
@@ -617,13 +635,15 @@ class TextExtractor:
         return ""
 
     @staticmethod
-    def _limit_rapidocr_image(image_path: str) -> None:
+    def _limit_rapidocr_image(image_path: str,
+                              env_name: str = "PREOP_RAPIDOCR_MAX_SIDE_LEN",
+                              default_side: int = 1600) -> None:
         """Ограничить сторону изображения, как это делает боевая обёртка RapidOCR."""
         try:
-            raw = os.getenv("PREOP_RAPIDOCR_MAX_SIDE_LEN", "1600").strip()
-            max_side = int(raw) if raw else 1600
+            raw = os.getenv(env_name, str(default_side)).strip()
+            max_side = int(raw) if raw else default_side
         except ValueError:
-            max_side = 1600
+            max_side = default_side
         image_cls = globals().get("Image")
         if max_side <= 0 or image_cls is None:
             return
@@ -674,6 +694,91 @@ class TextExtractor:
             log.warning("RapidOCR fallback: %s: %s", type(exc).__name__, exc)
         self._emit("log", level="info" if results else "warning", stage="ВТОРОЕ ЧТЕНИЕ OCR",
                    message=f"{self._current_name}: RapidOCR прочитал страниц {len(results)} из {total}")
+        return results
+
+    def _paddleocr_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
+        """Третий независимый OCR-читатель PaddleOCR (если установлен локально)."""
+        results: Dict[int, str] = {}
+        if (self._paddleocr_unavailable or not page_indices
+                or not self._paddleocr_reader_enabled()):
+            return results
+        total = len(page_indices)
+        self._emit("log", level="info", stage="ТРЕТЬЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: PaddleOCR проверяет страниц: {total}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="preop-paddleocr-") as tmp:
+                for position, index in enumerate(page_indices):
+                    self._activity("PaddleOCR — третье чтение", position, total,
+                                   current_page=index + 1,
+                                   message=(f"{self._current_name}: PaddleOCR, страница "
+                                            f"{index + 1} ({position + 1}/{total})"))
+                    try:
+                        pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(3, 3))
+                        image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
+                        pix.save(image_path)
+                        del pix
+                        self._limit_rapidocr_image(
+                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
+                        self._release_unused_memory()
+                        text = self._rapidocr_clean_text(paddle_reader.read_page(image_path))
+                        if text:
+                            results[index] = text
+                        self._activity("PaddleOCR — третье чтение", position + 1, total,
+                                       current_page=index + 1,
+                                       message=(f"{self._current_name}: PaddleOCR, страница "
+                                                f"{index + 1} проверена"))
+                    except ImportError as exc:
+                        self._paddleocr_unavailable = True
+                        log.info("PaddleOCR не установлен — третий читатель пропущен: %s", exc)
+                        break
+                    except Exception as exc:
+                        log.warning("PaddleOCR, страница %s: %s: %s",
+                                    index + 1, type(exc).__name__, exc)
+        except Exception as exc:
+            log.warning("PaddleOCR: %s: %s", type(exc).__name__, exc)
+        self._emit("log", level="info" if results else "warning", stage="ТРЕТЬЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: PaddleOCR прочитал страниц {len(results)} из {total}")
+        return results
+
+    def _vlm_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
+        """Локальный VLM-аудитор: только при явно настроенном loopback endpoint."""
+        results: Dict[int, str] = {}
+        if (self._vlm_unavailable or not page_indices
+                or not self._vlm_reader_enabled()):
+            return results
+        total = len(page_indices)
+        self._emit("log", level="info", stage="VLM-АУДИТОР",
+                   message=f"{self._current_name}: локальный VLM проверяет страниц: {total}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="preop-vlm-") as tmp:
+                for position, index in enumerate(page_indices):
+                    self._activity("VLM — локальный аудитор", position, total,
+                                   current_page=index + 1,
+                                   message=(f"{self._current_name}: VLM, страница "
+                                            f"{index + 1} ({position + 1}/{total})"))
+                    try:
+                        pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(3, 3))
+                        image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
+                        pix.save(image_path)
+                        del pix
+                        self._limit_rapidocr_image(image_path, "PREOP_VLM_MAX_SIDE_LEN", 1600)
+                        self._release_unused_memory()
+                        text = self._rapidocr_clean_text(vlm_reader.read_page(image_path))
+                        if text:
+                            results[index] = text
+                        self._activity("VLM — локальный аудитор", position + 1, total,
+                                       current_page=index + 1,
+                                       message=(f"{self._current_name}: VLM, страница "
+                                                f"{index + 1} проверена"))
+                    except Exception as exc:
+                        self._vlm_unavailable = True
+                        log.warning("VLM, страница %s: %s: %s",
+                                    index + 1, type(exc).__name__, exc)
+                        break
+        except Exception as exc:
+            log.warning("VLM: %s: %s", type(exc).__name__, exc)
+        self._emit("log", level="info" if results else "warning", stage="VLM-АУДИТОР",
+                   message=f"{self._current_name}: VLM прочитал страниц {len(results)} из {total}")
         return results
 
     def _ocrmypdf_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
@@ -751,15 +856,17 @@ class TextExtractor:
 
     def _record_engine_texts(self, doc: ExtractedDoc, index: int,
                              rapid_text: str = "", ocr_text: str = "",
+                             paddle_text: str = "", vlm_text: str = "",
                              mark_rechecked: bool = False) -> bool:
-        """Сохраняет чтения RapidOCR и OCRmyPDF отдельно от полей Tesseract."""
+        """Сохраняет чтения всех дополнительных движков отдельно от Tesseract."""
         page = doc.pages[index]
         if page.source == "text_layer":
             return False
         if not isinstance(page.engine_texts, dict):
             page.engine_texts = {}
         changed = False
-        for engine, text in (("rapidocr", rapid_text), ("ocrmypdf", ocr_text)):
+        for engine, text in (("rapidocr", rapid_text), ("ocrmypdf", ocr_text),
+                             ("paddleocr", paddle_text), ("vlm", vlm_text)):
             clean = (text or "").strip()
             if not clean:
                 continue
@@ -861,6 +968,33 @@ class TextExtractor:
         else:
             rapid = {}
         self._release_unused_memory()
+        need_paddle = ([i for i in pending
+                        if not (doc.pages[i].engine_texts or {}).get("paddleocr")]
+                       if self._paddleocr_reader_enabled() and not self._paddleocr_unavailable
+                       else [])
+        if need_paddle:
+            paddle_started = time.perf_counter()
+            try:
+                paddle = self._paddleocr_candidates(pdf, need_paddle)
+            finally:
+                self.stats["paddleocr_seconds"] += time.perf_counter() - paddle_started
+                self.stats["paddleocr_pages"] += len(need_paddle)
+        else:
+            paddle = {}
+        self._release_unused_memory()
+        need_vlm = ([i for i in pending
+                     if not (doc.pages[i].engine_texts or {}).get("vlm")]
+                    if self._vlm_reader_enabled() and not self._vlm_unavailable else [])
+        if need_vlm:
+            vlm_started = time.perf_counter()
+            try:
+                vlm = self._vlm_candidates(pdf, need_vlm)
+            finally:
+                self.stats["vlm_seconds"] += time.perf_counter() - vlm_started
+                self.stats["vlm_pages"] += len(need_vlm)
+        else:
+            vlm = {}
+        self._release_unused_memory()
         ocr_pages = [i for i in pending if ocr_all or doc.pages[i].source == "none"
                      or self._is_poor(doc.pages[i])]
         if ocr_pages:
@@ -875,7 +1009,9 @@ class TextExtractor:
         changed = 0
         for index in pending:
             page = doc.pages[index]
-            if self._record_engine_texts(doc, index, rapid.get(index, ""), ocr.get(index, "")):
+            if self._record_engine_texts(
+                    doc, index, rapid.get(index, ""), ocr.get(index, ""),
+                    paddle.get(index, ""), vlm.get(index, "")):
                 changed += 1
             if (ocr_all or page.source == "none" or self._is_poor(page)) \
                     and page.page not in doc.rechecked_pages:
@@ -926,31 +1062,70 @@ class TextExtractor:
     def _recheck_image_pages(self, doc: ExtractedDoc, data: bytes, page_indices: List[int]):
         if page_indices != [0]:
             return
-        if not self._rapidocr_fallback_enabled():
-            return
         page = doc.pages[0]
         if page.source == "text_layer":
             return
-        exe = self._rapidocr_executable()
-        if (page.engine_texts or {}).get("rapidocr"):
+        texts = page.engine_texts or {}
+        need_rapid = self._rapidocr_fallback_enabled() and not texts.get("rapidocr")
+        need_paddle = (self._paddleocr_reader_enabled() and not self._paddleocr_unavailable
+                       and not texts.get("paddleocr"))
+        need_vlm = (self._vlm_reader_enabled() and not self._vlm_unavailable
+                    and not texts.get("vlm"))
+        if not (need_rapid or need_paddle or need_vlm):
             if page.page not in doc.rechecked_pages:
                 doc.rechecked_pages.append(page.page)
             return
-        rapid_started = time.perf_counter()
+        rapid_text = paddle_text = vlm_text = ""
         try:
-            with tempfile.TemporaryDirectory(prefix="preop-rapidocr-") as tmp:
-                env = self._rapidocr_environment()
+            with tempfile.TemporaryDirectory(prefix="preop-extra-ocr-") as tmp:
                 image_path = os.path.join(tmp, "page-1.png")
                 image = Image.open(_io.BytesIO(data)).convert("RGB")
                 image.save(image_path, format="PNG")
-                self._limit_rapidocr_image(image_path)
-                text = self._rapidocr_read_page(exe, image_path, tmp, env)
-            self._record_engine_texts(doc, 0, rapid_text=text, mark_rechecked=True)
+                if need_rapid:
+                    rapid_started = time.perf_counter()
+                    try:
+                        self._limit_rapidocr_image(image_path)
+                        env = self._rapidocr_environment()
+                        exe = self._rapidocr_executable()
+                        rapid_text = self._rapidocr_read_page(exe, image_path, tmp, env)
+                    except Exception as exc:
+                        log.warning("RapidOCR для изображения: %s: %s", type(exc).__name__, exc)
+                    finally:
+                        self.stats["rapidocr_seconds"] += time.perf_counter() - rapid_started
+                        self.stats["rapidocr_pages"] += 1
+                if need_paddle:
+                    paddle_started = time.perf_counter()
+                    try:
+                        self._limit_rapidocr_image(
+                            image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
+                        paddle_text = self._rapidocr_clean_text(
+                            paddle_reader.read_page(image_path))
+                    except ImportError as exc:
+                        self._paddleocr_unavailable = True
+                        log.info("PaddleOCR не установлен: %s", exc)
+                    except Exception as exc:
+                        log.warning("PaddleOCR для изображения: %s: %s",
+                                    type(exc).__name__, exc)
+                    finally:
+                        self.stats["paddleocr_seconds"] += time.perf_counter() - paddle_started
+                        self.stats["paddleocr_pages"] += 1
+                if need_vlm:
+                    vlm_started = time.perf_counter()
+                    try:
+                        self._limit_rapidocr_image(image_path, "PREOP_VLM_MAX_SIDE_LEN", 1600)
+                        vlm_text = self._rapidocr_clean_text(vlm_reader.read_page(image_path))
+                    except Exception as exc:
+                        self._vlm_unavailable = True
+                        log.warning("VLM для изображения: %s: %s", type(exc).__name__, exc)
+                    finally:
+                        self.stats["vlm_seconds"] += time.perf_counter() - vlm_started
+                        self.stats["vlm_pages"] += 1
+            self._record_engine_texts(doc, 0, rapid_text=rapid_text,
+                                      paddle_text=paddle_text, vlm_text=vlm_text,
+                                      mark_rechecked=True)
         except Exception as exc:
-            log.warning("RapidOCR fallback для изображения: %s: %s", type(exc).__name__, exc)
-        finally:
-            self.stats["rapidocr_seconds"] += time.perf_counter() - rapid_started
-            self.stats["rapidocr_pages"] += 1
+            log.warning("Дополнительные OCR-движки для изображения: %s: %s",
+                        type(exc).__name__, exc)
 
     # ---------- Изображение ----------
     def _from_image(self, name: str, data: bytes) -> ExtractedDoc:

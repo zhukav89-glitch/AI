@@ -12,12 +12,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
 
 import auth as authlib                           # noqa: E402
+from admin_page import ADMIN_HTML                # noqa: E402
 from exporters import export_report              # noqa: E402
 import history as history_store                  # noqa: E402
 from monitoring import JobRegistry                # noqa: E402
@@ -30,6 +31,34 @@ MAX_ANALYZE_BODY_BYTES = 64 * 1024 * 1024
 settings = Settings.from_env()
 orchestrator = Orchestrator(settings)
 jobs = JobRegistry()
+
+
+def _audit_event(actor, action, target="", details=None, ip=""):
+    """Запись аудита не должна ломать основную операцию, но ошибка логируется."""
+    try:
+        history_store.add_audit(actor, action, target=target, details=details or {}, ip=ip)
+    except Exception:
+        logging.exception("audit write error action=%s actor=%r", action, actor)
+
+
+def _role_context(username):
+    try:
+        entry = authlib.get_user(username) or {}
+    except Exception:
+        logging.exception("role lookup error")
+        entry = {}
+    return entry, authlib.role_of(entry), authlib.permissions_for(entry)
+
+
+def _can(username, permission):
+    entry, _, permissions = _role_context(username)
+    return bool(entry and authlib.is_active(entry) and permission in permissions)
+
+
+def _admin_navigation(username):
+    if _can(username, "admin:users"):
+        return '<a class="userlink" id="adminLink" href="/admin">Администрирование</a>'
+    return ""
 
 
 def _persist_analysis_history(username, payload, result):
@@ -54,6 +83,8 @@ def _run_analysis_job(job_id, username, payload):
     jobs.start(job_id)
     started = time.monotonic()
     files = payload.get("files") or []
+    _audit_event(username, "analysis.start", target=job_id,
+                 details={"file_count": len(files)})
     logging.info("analysis job %s started user=%r files=%d", job_id, username, len(files))
     try:
         runner = Orchestrator(settings)
@@ -80,11 +111,15 @@ def _run_analysis_job(job_id, username, payload):
         jobs.emit(job_id, {"type": "log", "level": "success", "stage": "ЗАВЕРШЕНО",
                            "message": f"Обработка завершена: документов {docs_count}"})
         jobs.finish(job_id, response_payload)
+        _audit_event(username, "analysis.complete", target=job_id,
+                     details={"history_id": history_id, "documents": docs_count})
         logging.info("analysis job %s completed in %.1fs documents=%d history=%s",
                      job_id, time.monotonic() - started, docs_count, history_id)
     except Exception:
         logging.exception("analysis job %s error after %.1fs", job_id, time.monotonic() - started)
         jobs.fail(job_id)
+        _audit_event(username, "analysis.error", target=job_id,
+                     details={"file_count": len(files)})
 
 DIRECTIONS = ["хирургия", "урология", "гинекология", "пластика"]
 COMORB_KEYS = [
@@ -183,7 +218,7 @@ pre{white-space:pre-wrap;font-family:inherit}
 .m-log-line.level-error .m-log-message{color:#fca5a5}
 @media(max-width:680px){.monitor-head{align-items:flex-start;flex-direction:column}.monitor-meta{width:100%;justify-content:space-between}.m-log-line{grid-template-columns:54px minmax(0,1fr)}.m-log-stage{grid-column:2}.m-log-message{grid-column:2}.m-doc{grid-template-columns:26px minmax(0,1fr)}.m-doc-side{grid-column:2;align-items:flex-start;text-align:left;flex-direction:row;flex-wrap:wrap}.m-doc-more{max-width:100%}}
 </style></head><body><div class="wrap">
-<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span><a class="userlink" id="accountLink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
+<div class="userbar"><span>Вы вошли как <strong>__PREOP_USER__</strong></span>__ADMIN_NAV__<a class="userlink" id="accountLink" href="/account">Личный кабинет</a><button type="button" id="logout">Выйти</button></div>
 <h1>ПреОпКонтроль</h1>
 <div class="sub">Проверка предоперационного обследования по приказу №41-ОД. Внутренний контур, данные не покидают сервер. Итоговое заключение выносит врач.</div>
 
@@ -442,6 +477,7 @@ async function downloadExport(format,button){
 }
 document.querySelectorAll('.export-btn').forEach(btn=>{btn.onclick=()=>downloadExport(btn.dataset.exportFormat,btn)});
 $('accountLink').onclick=async(e)=>{e.preventDefault();if(!(await openAuthenticatedPage('/account')))window.location.reload()};
+if($('adminLink'))$('adminLink').onclick=async(e)=>{e.preventDefault();if(!(await openAuthenticatedPage('/admin')))window.location.reload()};
 $('logout').onclick=async()=>{ $('logout').disabled=true; try{ await fetch(window.location.origin+'/api/logout',{method:'POST',headers:authHeaders()}); } finally { storeAuthToken('');window.location.reload(); } };
 })();
 </script></html>"""
@@ -578,10 +614,14 @@ class Handler(BaseHTTPRequestHandler):
         entry = authlib.get_user(username) or {}
         display_name = str(entry.get("display_name") or username)
         created_at = str(entry.get("created_at") or "")
+        role = authlib.role_of(entry)
         replacements = {
             "__DISPLAY_NAME__": html_lib.escape(display_name),
             "__USERNAME__": html_lib.escape(username),
             "__CREATED_AT__": html_lib.escape(created_at),
+            "__ROLE_LABEL__": html_lib.escape(authlib.ROLE_LABELS[role]),
+            "__ADMIN_NAV__": _admin_navigation(username),
+            "__CAN_READ_ALL__": "true" if authlib.has_permission(role, "history:read_all") else "false",
         }
         pattern = re.compile("|".join(re.escape(key) for key in replacements))
         return pattern.sub(lambda match: replacements[match.group(0)], ACCOUNT_HTML)
@@ -638,7 +678,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/login":
                     self._redirect("/")
                     return
-                page = HTML.replace("__PREOP_USER__", html_lib.escape(username))
+                page = (HTML.replace("__PREOP_USER__", html_lib.escape(username))
+                        .replace("__ADMIN_NAV__", _admin_navigation(username)))
             else:
                 page = LOGIN_HTML
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
@@ -666,6 +707,67 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, self._account_html(username).encode("utf-8"),
                        "text/html; charset=utf-8")
+        elif path == "/admin":
+            username = self._current_user()
+            if not username:
+                self._redirect("/")
+                return
+            if not _can(username, "admin:users"):
+                self._send(403, (
+                    '<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">'
+                    '<title>Доступ запрещён</title></head><body style="font-family:Arial,sans-serif;'
+                    'padding:40px;color:#0b2b3d"><h1>Доступ запрещён</h1>'
+                    '<p>Раздел администрирования доступен только администраторам.</p>'
+                    '<p><a href="/">Вернуться в приложение</a></p></body></html>'
+                ).encode("utf-8"), "text/html; charset=utf-8")
+                return
+            entry = authlib.get_user(username) or {}
+            display_name = str(entry.get("display_name") or username)
+            page = (ADMIN_HTML.replace("__DISPLAY_NAME__", html_lib.escape(display_name))
+                    .replace("__USERNAME__", html_lib.escape(username)))
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/admin/users":
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            if not _can(username, "admin:users"):
+                self._json(403, {"success": False, "error": "Требуются права администратора"})
+                return
+            try:
+                self._json(200, {
+                    "success": True,
+                    "users": authlib.list_users_safe(),
+                    "roles": [{"value": role, "label": authlib.ROLE_LABELS[role]}
+                              for role in authlib.ROLES],
+                })
+            except Exception:
+                logging.exception("admin users list error")
+                self._json(500, {"success": False, "error": "Не удалось загрузить пользователей"})
+        elif path == "/api/admin/audit":
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            if not _can(username, "audit:read"):
+                self._json(403, {"success": False, "error": "Недостаточно прав для журнала аудита"})
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                limit = int((query.get("limit") or ["100"])[0])
+                offset = int((query.get("offset") or ["0"])[0])
+            except (TypeError, ValueError):
+                self._json(400, {"success": False, "error": "Некорректные параметры журнала"})
+                return
+            actor = (query.get("actor") or [""])[0]
+            action = (query.get("action") or [""])[0]
+            try:
+                result = history_store.list_audit(limit=limit, offset=offset,
+                                                  actor=actor, action=action)
+                self._json(200, {"success": True, **result})
+            except Exception:
+                logging.exception("audit list error")
+                self._json(500, {"success": False, "error": "Не удалось загрузить журнал"})
         elif path.startswith("/api/analysis/"):
             username = self._current_user()
             if not username:
@@ -675,7 +777,8 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", job_id):
                 self._json(404, {"success": False, "error": "Задача мониторинга не найдена"})
                 return
-            snapshot = jobs.snapshot(job_id, username)
+            snapshot = jobs.snapshot(job_id, username,
+                                     allow_any=_can(username, "history:read_all"))
             if snapshot is None:
                 self._json(404, {"success": False,
                                  "error": "Задача не найдена: возможно, сервер был перезапущен"})
@@ -686,8 +789,20 @@ class Handler(BaseHTTPRequestHandler):
             if not username:
                 self._json(401, {"success": False, "error": "Требуется авторизация"})
                 return
+            query = parse_qs(urlsplit(self.path).query)
+            scope = (query.get("scope") or ["own"])[0].strip().lower()
             try:
-                items = history_store.list_requests(username)
+                if scope == "all":
+                    if not _can(username, "history:read_all"):
+                        self._json(403, {"success": False,
+                                         "error": "Недостаточно прав для просмотра всех отчётов"})
+                        return
+                    items = history_store.list_all_requests()
+                elif scope == "own":
+                    items = history_store.list_requests(username)
+                else:
+                    self._json(400, {"success": False, "error": "Неизвестная область истории"})
+                    return
             except Exception:
                 logging.exception("history list error")
                 self._json(500, {"success": False, "error": "Не удалось загрузить историю"})
@@ -705,8 +820,9 @@ class Handler(BaseHTTPRequestHandler):
             if not raw_id.isdigit():
                 self._json(404, {"success": False, "error": "Отчёт не найден"})
                 return
+            allow_any = _can(username, "history:read_all")
             try:
-                item = history_store.get_request(username, int(raw_id))
+                item = history_store.get_request(username, int(raw_id), allow_any=allow_any)
             except Exception:
                 logging.exception("history read error")
                 self._json(500, {"success": False, "error": "Не удалось загрузить отчёт"})
@@ -724,11 +840,17 @@ class Handler(BaseHTTPRequestHandler):
                                      "error": "Не удалось сформировать файл"})
                     return
                 filename = "preop-report-{}.{}".format(item["id"], extension)
+                _audit_event(username, "report.export", target=str(item["id"]),
+                             details={"format": fmt, "owner": item.get("username", "")},
+                             ip=self.client_address[0])
                 self._send(
                     200, data, content_type,
                     [("Content-Disposition", 'attachment; filename="{}"'.format(filename))],
                 )
                 return
+            _audit_event(username, "report.view", target=str(item["id"]),
+                         details={"owner": item.get("username", "")},
+                         ip=self.client_address[0])
             self._json(200, {"success": True, **item})
         elif path == "/api/health":
             import shutil
@@ -785,8 +907,14 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_change_password()
             return
         if path == "/api/logout":
+            username = self._current_user()
+            if username:
+                _audit_event(username, "logout", ip=self.client_address[0])
             self._json(200, {"success": True},
                        [("Set-Cookie", authlib.session_cookie("", max_age=0))])
+            return
+        if path.startswith("/api/admin/"):
+            self._handle_admin(path)
             return
         if path != "/api/analyze":
             self._json(404, {"success": False, "error": "not found"})
@@ -794,6 +922,9 @@ class Handler(BaseHTTPRequestHandler):
         username = self._current_user()
         if not username:
             self._json(401, {"success": False, "error": "Требуется авторизация"})
+            return
+        if not _can(username, "analysis:run"):
+            self._json(403, {"success": False, "error": "Недостаточно прав для запуска анализа"})
             return
         try:
             payload = self._read_json(MAX_ANALYZE_BODY_BYTES)
@@ -830,6 +961,98 @@ class Handler(BaseHTTPRequestHandler):
             logging.exception("analyze error")
             self._json(500, {"success": False, "error": "Ошибка обработки документа"})
 
+    def _handle_admin(self, path: str):
+        actor = self._current_user()
+        if not actor:
+            self._json(401, {"success": False, "error": "Требуется авторизация"})
+            return
+        if not _can(actor, "admin:users"):
+            self._json(403, {"success": False, "error": "Требуются права администратора"})
+            return
+        # Административные POST не принимают одну только cookie: это защищает
+        # от CSRF-формы со стороннего сайта. Штатный интерфейс всегда шлёт Bearer.
+        if not self.headers.get("Authorization", "").strip().lower().startswith("bearer "):
+            self._json(403, {"success": False,
+                             "error": "Для административных изменений требуется Bearer-токен"})
+            return
+        payload = self._read_json(16384)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"success": False, "error": "Некорректный запрос"})
+            return
+        try:
+            if path == "/api/admin/users":
+                username = payload.get("username")
+                display_name = payload.get("display_name", "")
+                password = payload.get("password")
+                role = payload.get("role") or "user"
+                if not all(isinstance(value, str) for value in
+                           (username, display_name, password, role)):
+                    self._json(400, {"success": False, "error": "Некорректные поля пользователя"})
+                    return
+                user = authlib.create_user(username, password, display_name, role=role)
+                _audit_event(actor, "admin.user_create", target=user["username"],
+                             details={"role": user["role"]}, ip=self.client_address[0])
+                self._json(201, {"success": True, "user": user})
+                return
+            if path == "/api/admin/users/role":
+                username = payload.get("username")
+                role = payload.get("role")
+                if not isinstance(username, str) or not isinstance(role, str):
+                    self._json(400, {"success": False, "error": "Укажите пользователя и роль"})
+                    return
+                target = authlib.normalize_username(username)
+                if target == actor and role.strip().lower() != "admin":
+                    self._json(400, {"success": False,
+                                     "error": "Нельзя понизить собственную учётную запись"})
+                    return
+                old_role = authlib.get_role(target)
+                user = authlib.set_user_role(actor, target, role)
+                _audit_event(actor, "admin.role_change", target=target,
+                             details={"from": old_role or "", "to": user["role"]},
+                             ip=self.client_address[0])
+                self._json(200, {"success": True, "user": user})
+                return
+            if path == "/api/admin/users/status":
+                username = payload.get("username")
+                active = payload.get("active")
+                if not isinstance(username, str) or not isinstance(active, bool):
+                    self._json(400, {"success": False,
+                                     "error": "Укажите пользователя и новое состояние"})
+                    return
+                target = authlib.normalize_username(username)
+                user = authlib.set_user_active(actor, target, active)
+                action = "admin.user_enable" if active else "admin.user_disable"
+                _audit_event(actor, action, target=target,
+                             details={"active": active}, ip=self.client_address[0])
+                self._json(200, {"success": True, "user": user})
+                return
+            if path == "/api/admin/users/password":
+                username = payload.get("username")
+                new_password = payload.get("new_password")
+                if not isinstance(username, str) or not isinstance(new_password, str):
+                    self._json(400, {"success": False,
+                                     "error": "Укажите пользователя и новый пароль"})
+                    return
+                target = authlib.normalize_username(username)
+                user = authlib.admin_reset_password(actor, target, new_password)
+                _audit_event(actor, "admin.password_reset", target=target,
+                             ip=self.client_address[0])
+                self._json(200, {"success": True, "user": user,
+                                 "message": "Пароль сброшен; прежние сессии пользователя завершены"})
+                return
+            self._json(404, {"success": False, "error": "not found"})
+        except authlib.UsernameTaken as exc:
+            self._json(409, {"success": False, "error": str(exc)})
+        except PermissionError as exc:
+            self._json(403, {"success": False, "error": str(exc)})
+        except (authlib.LastAdminError, authlib.SelfLockoutError, ValueError) as exc:
+            self._json(400, {"success": False, "error": str(exc)})
+        except Exception:
+            logging.exception("admin action error path=%s actor=%r", path, actor)
+            self._json(500, {"success": False, "error": "Не удалось выполнить административное действие"})
+
     def _handle_login(self):
         payload = self._read_json(8192)
         if payload is None:
@@ -853,6 +1076,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not user:
             logging.warning("failed login attempt for %r", username.strip().lower()[:64])
+            rejected = username.strip().lower()[:64]
+            _audit_event(rejected, "login.failure", target=rejected,
+                         ip=self.client_address[0])
             self._json(401, {"success": False, "error": "Неверный логин или пароль"})
             return
         try:
@@ -863,10 +1089,17 @@ class Handler(BaseHTTPRequestHandler):
                              "error": "Авторизация временно недоступна"})
             return
         logging.info("login succeeded for %r", user["username"])
+        try:
+            authlib.mark_login(user["username"])
+        except Exception:
+            logging.exception("last login update error")
+        _audit_event(user["username"], "login.success", target=user["username"],
+                     ip=self.client_address[0])
         self._json(
             200,
             {"success": True, "username": user["username"],
              "display_name": user.get("display_name") or user["username"],
+             "role": user.get("role") or authlib.get_role(user["username"]) or "user",
              "token": token},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
@@ -908,10 +1141,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, {"success": False, "error": "Учётная запись создана, но вход не выполнен. Войдите вручную."})
             return
         logging.info("registered new user %r", user["username"])
+        _audit_event(user["username"], "register", target=user["username"],
+                     ip=self.client_address[0])
         self._json(
             201,
             {"success": True, "username": user["username"],
-             "display_name": user["display_name"], "token": token},
+             "display_name": user["display_name"], "role": user.get("role") or "user",
+             "token": token},
             [("Set-Cookie", authlib.session_cookie(token))],
         )
 
@@ -955,6 +1191,8 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         logging.info("password changed for %r", username)
+        _audit_event(username, "password.change", target=username,
+                     ip=self.client_address[0])
         self._json(
             200,
             {"success": True,
@@ -968,6 +1206,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    try:
+        promoted = authlib.bootstrap_admin_from_env()
+        if promoted:
+            logging.warning("bootstrap: пользователь %r получил роль администратора", promoted)
+    except Exception:
+        logging.exception("bootstrap administrator error")
     srv = ThreadingHTTPServer((settings.host, settings.port), Handler)
     print(f"ПреОпКонтроль запущен: http://{settings.host}:{settings.port}")
     print("Хранилище оригиналов:", os.path.abspath(settings.storage_dir))
