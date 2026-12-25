@@ -31,10 +31,12 @@ def _get_engine():
             return _engine
         from paddleocr import PaddleOCR
         attempts = (
-            {"lang": "ru", "use_angle_cls": True, "show_log": False},
+            {"lang": "ru", "use_angle_cls": True, "show_log": False,
+             "enable_mkldnn": False, "cpu_threads": 1},
             {"lang": "ru", "use_doc_orientation_classify": False,
-             "use_doc_unwarping": False, "use_textline_orientation": True},
-            {"lang": "ru"},
+             "use_doc_unwarping": False, "use_textline_orientation": True,
+             "enable_mkldnn": False, "cpu_threads": 1},
+            {"lang": "ru", "enable_mkldnn": False, "cpu_threads": 1},
         )
         last_error = None
         for kwargs in attempts:

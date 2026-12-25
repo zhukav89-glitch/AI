@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,6 +64,23 @@ class PaddleReaderTests(unittest.TestCase):
         paddle_reader._engine = _FakeModernPaddle()
         text = paddle_reader.read_page("page.png")
         self.assertEqual(text, "Калий 4,5 ммоль/л\nГлюкоза 5,1")
+
+    def test_engine_disables_mkldnn_for_paddlepaddle3(self):
+        captured = {}
+
+        class FakePaddleOCR:
+            def __init__(self, **kwargs):
+                if "show_log" in kwargs:
+                    raise ValueError("Unknown argument: show_log")
+                captured.update(kwargs)
+
+        paddle_reader._engine = None
+        fake_module = types.SimpleNamespace(PaddleOCR=FakePaddleOCR)
+        with mock.patch.dict(sys.modules, {"paddleocr": fake_module}):
+            engine = paddle_reader._get_engine()
+        self.assertIsInstance(engine, FakePaddleOCR)
+        self.assertIs(captured.get("enable_mkldnn"), False)
+        self.assertEqual(captured.get("cpu_threads"), 1)
 
     def test_engine_texts_accept_paddle_and_vlm_without_touching_tesseract(self):
         ex = TextExtractor(Settings(storage_dir=tempfile.mkdtemp()))

@@ -27,14 +27,6 @@ fi
 
 cd "$APP_DIR"
 
-# Ops diagnostics: show the previous PaddleOCR worker errors from journald.
-# Temporary block; remove after the runtime cause is fixed.
-echo "=== PaddleOCR runtime diagnostics (previous service run) ==="
-journalctl -u "$SERVICE" -n 500 --no-pager \
-  | grep -Ei 'paddle|worker|out of memory|killed|traceback' \
-  | tail -80 || true
-echo "=== end PaddleOCR runtime diagnostics ==="
-
 for cmd in python3 tesseract curl systemctl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Required command is missing: $cmd" >&2
@@ -59,8 +51,10 @@ paddle_ready() {
   [[ -x "$PADDLE_VENV/bin/python" ]] && "$PADDLE_VENV/bin/python" -c \
     'import sys; assert sys.version_info[:2] == (3, 13); import paddleocr, paddle' >/dev/null 2>&1
 }
+PADDLE_OCR_READY=0
 if paddle_ready; then
   echo "PaddleOCR already installed in $PADDLE_VENV: $("$PADDLE_VENV/bin/python" -m pip show paddleocr | awk '/^Version:/{print $2}')"
+  PADDLE_OCR_READY=1
 else
   echo "Preparing $PADDLE_VENV (Python 3.13 + PaddleOCR)..."
   # OpenCV/PaddlePaddle требуют системные libGL/libgomp/libglib, которых нет
@@ -112,6 +106,7 @@ else
   if paddle_ready; then
     chmod -R a+rX "$PADDLE_VENV"
     echo "PaddleOCR import OK in $PADDLE_VENV: $("$PADDLE_VENV/bin/python" -m pip show paddleocr | awk '/^Version:/{print $2}')"
+    PADDLE_OCR_READY=1
   else
     echo "WARNING: PaddleOCR import check failed; continuing without the optional reader" >&2
   fi
@@ -140,6 +135,27 @@ install -m 0644 -o root -g root deploy/preop-prune-uploads.timer "/etc/systemd/s
 if [[ -x /opt/rapidocr-venv/bin/python ]]; then
   install -m 0755 -o root -g root deploy/rapidocr-ru /opt/rapidocr-venv/bin/rapidocr-ru
   ln -sfn /opt/rapidocr-venv/bin/rapidocr-ru /usr/local/bin/rapidocr-ru
+fi
+
+if [[ "$PADDLE_OCR_READY" == "1" ]]; then
+  echo "Running PaddleOCR runtime smoke test..."
+  PADDLE_SMOKE_DIR="$(mktemp -d /tmp/preop-paddleocr-smoke.XXXXXX)"
+  chown "$APP_USER:$APP_GROUP" "$PADDLE_SMOKE_DIR"
+  PADDLE_CACHE_HOME="$DATA_DIR/storage/.ocr-cache/paddleocr-home"
+  install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$PADDLE_CACHE_HOME"
+  install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$PADDLE_CACHE_HOME/cache"
+  if runuser -u "$APP_USER" -- env HOME="$PADDLE_CACHE_HOME" \
+       XDG_CACHE_HOME="$PADDLE_CACHE_HOME/cache" FLAGS_use_mkldnn=0 \
+       /opt/paddleocr-venv/bin/python "$APP_DIR/deploy/paddleocr-smoke.py" \
+       "$PADDLE_SMOKE_DIR/smoke.png" >"$PADDLE_SMOKE_DIR/out.txt" 2>"$PADDLE_SMOKE_DIR/err.txt"; then
+    cat "$PADDLE_SMOKE_DIR/out.txt"
+    echo "PaddleOCR runtime smoke test OK"
+  else
+    smoke_rc=$?
+    echo "WARNING: PaddleOCR runtime smoke test failed (rc=$smoke_rc)" >&2
+    tail -n 50 "$PADDLE_SMOKE_DIR/err.txt" >&2 || true
+  fi
+  rm -rf -- "$PADDLE_SMOKE_DIR"
 fi
 
 # Once a certificate exists, install the HTTPS reverse proxy configuration.
