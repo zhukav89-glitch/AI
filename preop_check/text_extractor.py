@@ -92,6 +92,7 @@ class TextExtractor:
     MIN_TEXT_LAYER_CHARS = 40   # меньше — считаем слой пустым и делаем OCR
     OCR_TIMEOUT = 180           # секунд на одно чтение страницы
     RAPIDOCR_TIMEOUT = 300      # секунд на одну страницу RapidOCR
+    PADDLEOCR_TIMEOUT = 600     # секунд на страницу, включая первую загрузку модели
     OCRMYPDF_TIMEOUT = 900      # общий предохранитель для резервного прохода OCRmyPDF
     CACHE_FORMAT = 1
     LOW_RENDER_SCALE = 2.5       # первый проход ~180 dpi; слабая страница -> 216 dpi
@@ -118,6 +119,10 @@ class TextExtractor:
         self._rapidocr_temp_home: Optional[str] = None
         self._rapidocr_worker_disabled = False
         self._paddleocr_unavailable = False
+        self._paddleocr_inprocess_ok: Optional[bool] = None
+        self._paddleocr_worker = None
+        self._paddleocr_temp_home: Optional[str] = None
+        self._paddleocr_worker_disabled = False
         self._vlm_unavailable = False
         self.reset_stats()
         if pytesseract and settings and settings.tesseract_cmd:
@@ -128,6 +133,8 @@ class TextExtractor:
         self._rapidocr_inprocess_ok = None
         self._rapidocr_worker_disabled = False
         self._paddleocr_unavailable = False
+        self._paddleocr_inprocess_ok = None
+        self._paddleocr_worker_disabled = False
         self._vlm_unavailable = False
         self.stats = {
             "rapidocr_seconds": 0.0,
@@ -142,6 +149,9 @@ class TextExtractor:
             "rapidocr_worker_pages": 0,
             "rapidocr_inprocess_pages": 0,
             "rapidocr_cli_pages": 0,
+            "paddleocr_worker_starts": 0,
+            "paddleocr_worker_pages": 0,
+            "paddleocr_inprocess_pages": 0,
             "cache_hits": 0,
         }
 
@@ -551,11 +561,15 @@ class TextExtractor:
                     pass
 
     def close(self) -> None:
-        """Освободить процесс RapidOCR после завершения обработки задания."""
+        """Освободить OCR-процессы после завершения обработки задания."""
         self._stop_rapidocr_worker()
+        self._stop_paddleocr_worker()
         if self._rapidocr_temp_home:
             shutil.rmtree(self._rapidocr_temp_home, ignore_errors=True)
             self._rapidocr_temp_home = None
+        if self._paddleocr_temp_home:
+            shutil.rmtree(self._paddleocr_temp_home, ignore_errors=True)
+            self._paddleocr_temp_home = None
 
     def __del__(self):
         try:
@@ -696,6 +710,159 @@ class TextExtractor:
                    message=f"{self._current_name}: RapidOCR прочитал страниц {len(results)} из {total}")
         return results
 
+    @staticmethod
+    def _paddleocr_python() -> Optional[str]:
+        configured = os.getenv("PREOP_PADDLEOCR_PYTHON", "").strip()
+        candidates = ([configured] if configured else []) + ["/opt/paddleocr-venv/bin/python"]
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    def _paddleocr_environment(self) -> dict:
+        """Кэш моделей PaddleOCR в защищённом OCR-каталоге приложения."""
+        env = os.environ.copy()
+        if self._cache_dir:
+            home = os.path.join(self._cache_dir, "paddleocr-home")
+        else:
+            if not self._paddleocr_temp_home:
+                self._paddleocr_temp_home = tempfile.mkdtemp(prefix="preop-paddleocr-home-")
+            home = self._paddleocr_temp_home
+        cache_home = os.path.join(home, "cache")
+        try:
+            os.makedirs(cache_home, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(home, 0o700)
+                os.chmod(cache_home, 0o700)
+        except OSError as exc:
+            log.warning("PaddleOCR: не удалось подготовить кэш моделей %s: %s", cache_home, exc)
+        env["HOME"] = home
+        env["XDG_CACHE_HOME"] = cache_home
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
+
+    @staticmethod
+    def _paddleocr_worker_command(python: str) -> List[str]:
+        return [python, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "paddle_reader.py"), "--worker"]
+
+    def _start_paddleocr_worker(self, python: str, env: dict):
+        if self._paddleocr_worker_disabled:
+            return None
+        try:
+            proc = subprocess.Popen(
+                self._paddleocr_worker_command(python),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+            )
+        except Exception as exc:
+            log.warning("PaddleOCR worker не запущен: %s: %s", type(exc).__name__, exc)
+            self._paddleocr_worker_disabled = True
+            return None
+        self._paddleocr_worker = proc
+        self.stats["paddleocr_worker_starts"] += 1
+        log.info("PaddleOCR: запущен процесс из отдельного окружения")
+        return proc
+
+    def _stop_paddleocr_worker(self) -> None:
+        proc = self._paddleocr_worker
+        self._paddleocr_worker = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+        except Exception as exc:
+            log.debug("PaddleOCR worker: ошибка остановки: %s", exc)
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def _paddleocr_worker_read(self, image_path: str) -> Optional[str]:
+        if self._paddleocr_worker_disabled:
+            return None
+        python = self._paddleocr_python()
+        if not python:
+            return None
+        proc = self._paddleocr_worker
+        if proc is None or proc.poll() is not None:
+            proc = self._start_paddleocr_worker(python, self._paddleocr_environment())
+            if proc is None:
+                return None
+        try:
+            proc.stdin.write(os.path.abspath(image_path) + "\n")
+            proc.stdin.flush()
+            answers: queue.Queue = queue.Queue(maxsize=1)
+
+            def read_answer():
+                try:
+                    answers.put(("line", proc.stdout.readline()))
+                except Exception as exc:
+                    answers.put(("error", exc))
+
+            threading.Thread(target=read_answer, name="preop-paddleocr-stdout",
+                             daemon=True).start()
+            try:
+                kind, payload = answers.get(timeout=self.PADDLEOCR_TIMEOUT)
+            except queue.Empty:
+                log.warning("PaddleOCR worker: превышен таймаут %s сек (%s)",
+                            self.PADDLEOCR_TIMEOUT, os.path.basename(image_path))
+                self._stop_paddleocr_worker()
+                self._paddleocr_worker_disabled = True
+                return None
+            if kind == "error":
+                raise payload
+            line = payload
+            if not line:
+                raise RuntimeError("процесс закрыл канал")
+            response = json.loads(line)
+            if not response.get("ok"):
+                log.warning("PaddleOCR worker не прочитал %s: %s",
+                            os.path.basename(image_path), response.get("error"))
+                return ""
+            self.stats["paddleocr_worker_pages"] += 1
+            return self._rapidocr_clean_text(str(response.get("text") or ""))
+        except Exception as exc:
+            log.warning("PaddleOCR worker недоступен: %s: %s", type(exc).__name__, exc)
+            self._stop_paddleocr_worker()
+            self._paddleocr_worker_disabled = True
+            return None
+
+    def _paddleocr_read_page(self, image_path: str) -> Optional[str]:
+        """Сначала in-process пакет, затем отдельное окружение Python 3.13."""
+        if self._paddleocr_inprocess_ok is not False:
+            try:
+                text = self._rapidocr_clean_text(paddle_reader.read_page(image_path))
+                self._paddleocr_inprocess_ok = True
+                self.stats["paddleocr_inprocess_pages"] += 1
+                return text
+            except (ImportError, paddle_reader.PaddleReaderUnavailable) as exc:
+                self._paddleocr_inprocess_ok = False
+                log.info("PaddleOCR in-process недоступен: %s", exc)
+            except Exception as exc:
+                log.warning("PaddleOCR in-process, %s: %s: %s",
+                            os.path.basename(image_path), type(exc).__name__, exc)
+                if not self._paddleocr_python():
+                    return ""
+        return self._paddleocr_worker_read(image_path)
+
     def _paddleocr_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
         """Третий независимый OCR-читатель PaddleOCR (если установлен локально)."""
         results: Dict[int, str] = {}
@@ -720,17 +887,17 @@ class TextExtractor:
                         self._limit_rapidocr_image(
                             image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
                         self._release_unused_memory()
-                        text = self._rapidocr_clean_text(paddle_reader.read_page(image_path))
+                        text = self._paddleocr_read_page(image_path)
+                        if text is None:
+                            self._paddleocr_unavailable = True
+                            log.info("PaddleOCR недоступен — третий читатель пропущен")
+                            break
                         if text:
                             results[index] = text
                         self._activity("PaddleOCR — третье чтение", position + 1, total,
                                        current_page=index + 1,
                                        message=(f"{self._current_name}: PaddleOCR, страница "
                                                 f"{index + 1} проверена"))
-                    except (ImportError, paddle_reader.PaddleReaderUnavailable) as exc:
-                        self._paddleocr_unavailable = True
-                        log.info("PaddleOCR недоступен — третий читатель пропущен: %s", exc)
-                        break
                     except Exception as exc:
                         log.warning("PaddleOCR, страница %s: %s: %s",
                                     index + 1, type(exc).__name__, exc)
@@ -1100,11 +1267,12 @@ class TextExtractor:
                         image.save(image_path, format="PNG")
                         self._limit_rapidocr_image(
                             image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
-                        paddle_text = self._rapidocr_clean_text(
-                            paddle_reader.read_page(image_path))
-                    except (ImportError, paddle_reader.PaddleReaderUnavailable) as exc:
-                        self._paddleocr_unavailable = True
-                        log.info("PaddleOCR недоступен: %s", exc)
+                        text = self._paddleocr_read_page(image_path)
+                        if text is None:
+                            self._paddleocr_unavailable = True
+                            log.info("PaddleOCR недоступен для изображения")
+                        else:
+                            paddle_text = text
                     except Exception as exc:
                         log.warning("PaddleOCR для изображения: %s: %s",
                                     type(exc).__name__, exc)

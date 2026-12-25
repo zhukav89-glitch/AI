@@ -8,6 +8,8 @@
 координатам ячеек тем же способом, что и RapidOCR.
 """
 import json
+import os
+import sys
 import threading
 
 from rapid_reader import group_rows
@@ -157,3 +159,29 @@ def read_page(image) -> str:
         except (TypeError, ValueError, IndexError):
             pass
     return "\n".join(str(text).strip() for text in texts if str(text).strip())
+
+
+def _serve_worker() -> int:
+    """Долгоживущий процесс для отдельного окружения Python 3.13."""
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+    # stdout — только JSON-протокол; логи модели уводим в stderr.
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    for line in sys.stdin:
+        path = line.strip()
+        if not path:
+            continue
+        try:
+            payload = {"ok": True, "text": read_page(path) or ""}
+        except Exception as exc:
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        protocol.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        protocol.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        raise SystemExit(_serve_worker())
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: paddle_reader.py IMAGE | paddle_reader.py --worker")
+    print(read_page(sys.argv[1]))

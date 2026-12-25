@@ -572,17 +572,28 @@ Tesseract в несколько проходов; по замеру на реа�
 вызовы OCR в одном задании дают ровно один запуск модели, что шум в stdout
 модели не ломает протокол и что worker закрывается даже при ошибке обработки.
 
-### Третий читатель: PaddleOCR и локальный VLM (версия 1.26)
+### Третий читатель: PaddleOCR и локальный VLM (версии 1.26–1.27)
 
 Оба движка необязательны и не входят в `requirements.txt`: на VPS с 1 ГБ RAM
 базовый контур продолжает работать на Tesseract, RapidOCR и OCRmyPDF.
 
 - **PaddleOCR** (`paddle_reader.py`) — полноценный независимый третий OCR-голос.
-  Он читает каждую страницу-скана, если пакет `paddleocr` установлен в окружении
-  приложения. Поддерживаются ветки 2.x (`ocr`) и 3.x (`predict`); строки
-  собираются по координатам ячеек. Отключение: `PREOP_PADDLEOCR_READER=0`;
-  сторона изображения ограничивается `PREOP_PADDLEOCR_MAX_SIDE_LEN` (1600 px).
-  Если пакета нет, приложение пишет info и продолжает без него.
+  Поддерживаются ветки 2.x (`ocr`) и 3.x (`predict`); строки собираются по
+  координатам ячеек. Отключение: `PREOP_PADDLEOCR_READER=0`; сторона
+  изображения ограничивается `PREOP_PADDLEOCR_MAX_SIDE_LEN` (1600 px).
+  В production основной `.venv` работает на Python 3.14, для которого нет
+  wheels PaddlePaddle. Поэтому `deploy/deploy.sh` создаёт отдельное окружение
+  `/opt/paddleocr-venv` на Python 3.13, ставит туда
+  `paddlepaddle==3.3.1` и `paddleocr==3.8.0`, а приложение запускает
+  `paddle_reader.py --worker` через `/opt/paddleocr-venv/bin/python`.
+  Если системного `python3.13` нет, deploy ставит `uv` в `.venv` приложения и
+  скачивает управляемый Python 3.13 в `/opt/paddleocr-python`; путь к другому
+  интерпретатору можно задать через `PREOP_PADDLEOCR_PYTHON`. Worker
+  переиспользуется на всех страницах задания, кэш моделей находится в
+  `<ocr_cache_dir>/paddleocr-home` (не удаляется ежедневной очисткой файлов
+  `.ocr-cache`), а при недоступности окружения приложение пишет info и
+  продолжает без PaddleOCR. Если пакет `paddleocr` всё же установлен в основном
+  окружении, используется быстрый in-process путь.
 - **Локальный VLM-аудитор** (`vlm_reader.py`) — только OpenAI-совместимый
   `/v1/chat/completions` на `localhost`/`127.0.0.1`/`::1`. Настройка:
   `PREOP_VLM_URL=http://127.0.0.1:11434/v1/chat/completions`,
@@ -602,6 +613,7 @@ Tesseract в несколько проходов; по замеру на реа�
 - если два независимых OCR согласны, а третий OCR не смог прочитать значение,
   это не мешает подтверждению; в таблице отчёта появляются колонки PaddleOCR и
   VLM (советник);
-- `timings` дополняется `paddleocr_seconds`, `paddleocr_pages`, `vlm_seconds`,
-  `vlm_pages`. Включать эти тяжёлые движки на 1-ядерном VPS с 1 ГБ RAM без
-  увеличения памяти не следует: они предназначены для более мощного контура.
+- `timings` дополняется `paddleocr_seconds`, `paddleocr_pages`,
+  `paddleocr_worker_starts`, `paddleocr_worker_pages`,
+  `paddleocr_inprocess_pages`, `vlm_seconds`, `vlm_pages`. PaddleOCR и VLM
+  требуют заметно больше памяти, чем базовый контур.
