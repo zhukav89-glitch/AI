@@ -208,6 +208,68 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
     return result
 
 
+def _paddle_could_help(verdict: Verdict) -> bool:
+    """Нужен ли третий OCR для этого вердикта (а не ошибка парсера единиц)."""
+    if verdict.status == OK:
+        return False
+    text = " | ".join(verdict.reasons)
+    if any(marker in text for marker in (
+            "независимого подтверждения нет", "движки расходятся",
+            "в отчете ", "только VLM")):
+        return True
+    if verdict.status == ERROR:
+        # «отрицательно» вместо числа — согласованное чтение, не повод гонять
+        # дорогой третий OCR; остальные ошибки чтения — повод.
+        return not (verdict.reasons
+                    and all("текст вместо числа" in reason
+                            for reason in verdict.reasons))
+    return False
+
+
+def paddle_candidate_pages(docs_by_file: dict, extracted: dict) -> dict:
+    """Выбрать 1-based страницы с неподтверждёнными/спорными показателями.
+
+    Вызывается после Tesseract и RapidOCR/OCRmyPDF, но до PaddleOCR:
+    PaddleOCR обрабатывает только эти страницы, а не весь пакет сканов.
+    """
+    result = {}
+    for file_name, parts in docs_by_file.items():
+        doc = extracted.get(file_name)
+        if doc is None:
+            continue
+        page_numbers = set()
+        for part in parts:
+            for finding in getattr(part, "findings", []):
+                if getattr(finding, "source_kind", None) != "ocr":
+                    continue
+                try:
+                    page_num = int(finding.source_page)
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if page_num > 0:
+                    page_numbers.add(page_num)
+        selected = []
+        for page_num in sorted(page_numbers):
+            page = next((p for p in doc.pages if p.page == page_num), None)
+            if page is None or page.source not in ("ocr", "none"):
+                continue
+            if (page.engine_texts or {}).get("paddleocr"):
+                continue
+            readings = {
+                "tesseract": [text for text in (
+                    page.table_text, page.text, page.alt_text, page.alt2_text) if text],
+            }
+            readings.update(getattr(page, "engine_texts", None) or {})
+            verdicts = {}
+            for urine, dictionary in ((False, ANALYTES), (True, URINE_ANALYTES)):
+                verdicts.update(judge_page(readings, dictionary, file_name, page_num))
+            if any(_paddle_could_help(v) for v in verdicts.values()):
+                selected.append(page_num)
+        if selected:
+            result[file_name] = selected
+    return result
+
+
 def summary(verdicts: List[Verdict]) -> Dict:
     n = {s: sum(v.status == s for v in verdicts) for s in (OK, CHECK, ERROR)}
     total = len(verdicts)

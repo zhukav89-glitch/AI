@@ -80,6 +80,23 @@ class OcrCascadeTests(unittest.TestCase):
         self.assertEqual(order[-1], ("secondary", [0]))
         self.assertEqual(order.count("tesseract"), 2)
 
+    def test_deferred_secondary_skips_automatic_recheck(self):
+        if not text_extractor.pymupdf:
+            self.skipTest("PyMuPDF недоступен")
+        pdf = text_extractor.pymupdf.open()
+        pdf.new_page()
+        data = pdf.tobytes()
+        pdf.close()
+        ex = TextExtractor(Settings(storage_dir="unused"))
+        ex.defer_secondary = True
+        pt = PageText(1, "Общий анализ крови " * 10, "ocr", 70.0)
+        with mock.patch.object(TextExtractor, "_image_to_page", return_value=pt), \
+                mock.patch.object(TextExtractor, "_recheck_pdf_pages") as recheck:
+            doc = ex._from_pdf("scan.pdf", data)
+        recheck.assert_not_called()
+        self.assertEqual(len(doc.pages), 1)
+        self.assertEqual(doc.pages[0].engine_texts, {})
+
     def test_recheck_is_not_repeated(self):
         ex = TextExtractor(Settings())
         doc = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
@@ -111,7 +128,7 @@ class OcrCascadeTests(unittest.TestCase):
                             and "Tesseract не распознал" in log["detail"]
                             for log in result["audit_log"]))
 
-    def test_orchestrator_does_not_retry_complete_tesseract_text(self):
+    def test_orchestrator_sends_finding_page_only_to_second_voice(self):
         settings = Settings(storage_dir="unused")
         ed = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
         saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
@@ -120,7 +137,9 @@ class OcrCascadeTests(unittest.TestCase):
                 mock.patch.object(orch.extractor, "extract", return_value=ed), \
                 mock.patch.object(orch.extractor, "recheck_pages", return_value=False) as retry:
             result = orch.process(saved, surgery_date_str="2026-12-22")
-            retry.assert_not_called()
+            retry.assert_called_once()
+            self.assertEqual(retry.call_args.args[2], [1])
+            self.assertIs(retry.call_args.kwargs["allow_paddle"], False)
         self.assertIn("135", result["report_markdown"])
 
 

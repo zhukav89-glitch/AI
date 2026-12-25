@@ -102,6 +102,19 @@ class PaddleReaderTests(unittest.TestCase):
 
 
 class ThirdReaderJudgeTests(unittest.TestCase):
+    def test_paddle_candidates_are_limited_to_unresolved_pages(self):
+        doc = ExtractedDoc("scan.pdf", [
+            PageText(1, "Калий 3,8 ммоль/л", "ocr", 85.0),
+            PageText(2, "Натрий 140 ммоль/л 136-145", "ocr", 90.0,
+                     engine_texts={"rapidocr": ["Натрий 140 ммоль/л 136-145"]}),
+        ])
+        findings = [types.SimpleNamespace(source_kind="ocr", source_page=1),
+                    types.SimpleNamespace(source_kind="ocr", source_page=2)]
+        part = types.SimpleNamespace(findings=findings)
+        candidates = ocr_judge.paddle_candidate_pages(
+            {"scan.pdf": [part]}, {"scan.pdf": doc})
+        self.assertEqual(candidates, {"scan.pdf": [1]})
+
     def test_two_independent_readers_confirm_when_third_is_invalid(self):
         verdict = ocr_judge.judge_page({
             "tesseract": ["Калий 42 ммоль/л 3,5-5,1"],
