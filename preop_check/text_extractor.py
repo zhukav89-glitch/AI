@@ -505,6 +505,9 @@ class TextExtractor:
         env["HOME"] = home
         env["XDG_CACHE_HOME"] = cache_home
         env["PYTHONIOENCODING"] = "utf-8"
+        # PaddlePaddle 3.3.1 на CPU с oneDNN падает на PIR-атрибутах
+        # (NotImplementedError в onednn_instruction.cc); отключаем MKLDNN.
+        env["FLAGS_use_mkldnn"] = "0"
         return env
 
     @staticmethod
