@@ -158,6 +158,32 @@ class OcrCascadeTests(unittest.TestCase):
             orch.process(saved, surgery_date_str="2026-12-22")
         enrich.assert_not_called()
 
+    def test_paddle_consensus_pti_is_reparsed_into_main_report(self):
+        text = "Коагулограмма\nАЧТВ 24,56 сек 20,8-28,2\nФибриноген 2 г/л 2-4\nМНО 0,94 0,8-1,4"
+        ed = ExtractedDoc("scan.pdf", [PageText(
+            1, text, "ocr", 85.0, alt_text=text,
+            engine_texts={"rapidocr": ["ПТИ 115.1 % 70-130"]})])
+        saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
+        orch = Orchestrator(Settings(storage_dir="unused"))
+
+        def add_paddle(doc, data, pages):
+            self.assertEqual(pages, [1])
+            doc.pages[0].engine_texts.setdefault("paddleocr", []).append("ПТИ 115.1 % 70-130")
+            return 1
+
+        with mock.patch.object(orch, "_save_files", return_value=saved), \
+                mock.patch.object(orch.extractor, "extract", return_value=ed), \
+                mock.patch.object(orch.extractor, "recheck_pages", return_value=False), \
+                mock.patch.object(orch.extractor, "enrich_paddleocr_pages",
+                                  side_effect=add_paddle):
+            result = orch.process(saved, surgery_date_str="2026-12-22")
+        main = {i["analyte"]: i for i in result["ocr_quality"]["items"]}
+        self.assertIn("пти", main)
+        self.assertEqual(main["пти"]["status"], "ПОДТВЕРЖДЕНО")
+        self.assertTrue(main["пти"]["in_report"])
+        self.assertFalse([i for i in result["ocr_quality"]["service_items"]
+                          if i["analyte"] == "пти"])
+
 
 if __name__ == "__main__":
     unittest.main()

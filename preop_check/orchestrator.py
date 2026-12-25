@@ -263,6 +263,7 @@ class Orchestrator:
         }
         if paddle_candidates:
             paddle_total = sum(len(pages) for pages in paddle_candidates.values())
+            paddle_changed = False
             self._log("ТРЕТЬЕ ЧТЕНИЕ OCR",
                       f"PaddleOCR выборочно проверяет спорных страниц: {paddle_total} "
                       f"(лимит {paddle_limit}) из "
@@ -290,10 +291,16 @@ class Orchestrator:
                     log.exception("PaddleOCR: ошибка выборочного чтения")
                     enriched = 0
                 if enriched:
+                    paddle_changed = True
                     try:
                         self.extractor.save_cache(ed, data)
                     except Exception:
                         log.exception("Не удалось обновить OCR-кэш после PaddleOCR")
+            if paddle_changed:
+                # После PaddleOCR нужен повторный разбор: он может дать второй
+                # независимый голос для показателя, пропущенного Tesseract
+                # (например, ПТИ: RapidOCR + PaddleOCR согласны по 115.1).
+                docs, docs_by_file = parse_all()
         extraction_seconds = time.perf_counter() - extraction_started
 
         # 4. Карточка пациента и защита дат (до валидации — она зависит от дат)
