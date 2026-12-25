@@ -174,6 +174,21 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual((pti.status, pti.values.get("rapidocr"), pti.values.get("paddleocr")),
                          (OK, "115.1", "115.1"))
 
+    def test_pti_single_secondary_voice_is_visible_but_not_confirmed(self):
+        text = "Коагулограмма\nАЧТВ 24,56 сек 20,8-28,2\nФибриноген 2 г/л 2-4\nМНО 0,94 0,8-1,4"
+        page = PageText(1, text, "ocr", 85.0, alt_text=text,
+                        engine_texts={"rapidocr": ["ПТИ 115.1 % 70-130"]})
+        extracted = ExtractedDoc("scan.pdf", [page])
+        docs = DocumentParser().parse_many("scan.pdf", extracted)
+        vals = {f.analyte: f for d in docs for f in d.findings}
+        self.assertIn("пти", vals)
+        for f in vals.values():
+            validate_finding(f)
+        verdicts = judge_case(docs, {"scan.pdf": extracted})
+        pti = next(v for v in verdicts if v.analyte == "пти")
+        self.assertTrue(pti.in_report)
+        self.assertEqual(pti.status, CHECK)
+
     def test_urine_bilirubin_is_not_duplicated_as_blood_bilirubin(self):
         text = "Общий анализ крови\nОбщий анализ мочи\nБилирубин отрицательно\nЛейкоциты 2 кл/мкл 0-20"
         d = DocumentParser().parse("mixed.pdf", ExtractedDoc("mixed.pdf", [

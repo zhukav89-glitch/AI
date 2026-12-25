@@ -860,10 +860,10 @@ class DocumentParser:
                 if page.source == "ocr" and len(texts) < 2:
                     f.readings = 1
                 result.append(f)
-            # ПТИ иногда отсутствует в Tesseract-тексте, но его независимо
-            # читают RapidOCR и PaddleOCR. Два согласных независимых голоса
-            # позволяют внести показатель в основной отчёт, не ослабляя
-            # правило подтверждения.
+            # ПТИ иногда отсутствует в Tesseract-тексте, но его читает
+            # RapidOCR/PaddleOCR. Вносим кандидата в основной отчёт, не ослабляя
+            # правило подтверждения: один голос останется «ПРОВЕРИТЬ», два
+            # согласных независимых голоса дадут «ПОДТВЕРЖДЕНО».
             if (dictionary is ANALYTES and page.source == "ocr"
                     and not any(f.analyte == "пти" for f in result)):
                 by_engine = {}
@@ -881,11 +881,12 @@ class DocumentParser:
                             engine_candidates, dictionary["пти"].get("plaus"))
                         if merged_engine.value is not None:
                             by_engine[engine] = round(merged_engine.value, 6)
-                if len(by_engine) >= 2 and len(set(by_engine.values())) == 1:
+                if by_engine and len(set(by_engine.values())) == 1:
                     merged_secondary = self._merge_readings(
                         secondary_candidates, dictionary["пти"].get("plaus"))
                     merged_secondary.source_kind = page.source
-                    merged_secondary.readings = len(by_engine)
+                    if merged_secondary.value is not None:
+                        merged_secondary.readings = len(by_engine)
                     result.append(merged_secondary)
         seen, uniq = set(), []
         for f in result:
