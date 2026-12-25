@@ -727,9 +727,9 @@ class TextExtractor:
                                        current_page=index + 1,
                                        message=(f"{self._current_name}: PaddleOCR, страница "
                                                 f"{index + 1} проверена"))
-                    except ImportError as exc:
+                    except (ImportError, paddle_reader.PaddleReaderUnavailable) as exc:
                         self._paddleocr_unavailable = True
-                        log.info("PaddleOCR не установлен — третий читатель пропущен: %s", exc)
+                        log.info("PaddleOCR недоступен — третий читатель пропущен: %s", exc)
                         break
                     except Exception as exc:
                         log.warning("PaddleOCR, страница %s: %s: %s",
@@ -1078,12 +1078,12 @@ class TextExtractor:
         rapid_text = paddle_text = vlm_text = ""
         try:
             with tempfile.TemporaryDirectory(prefix="preop-extra-ocr-") as tmp:
-                image_path = os.path.join(tmp, "page-1.png")
                 image = Image.open(_io.BytesIO(data)).convert("RGB")
-                image.save(image_path, format="PNG")
                 if need_rapid:
                     rapid_started = time.perf_counter()
                     try:
+                        image_path = os.path.join(tmp, "rapid-page-1.png")
+                        image.save(image_path, format="PNG")
                         self._limit_rapidocr_image(image_path)
                         env = self._rapidocr_environment()
                         exe = self._rapidocr_executable()
@@ -1096,13 +1096,15 @@ class TextExtractor:
                 if need_paddle:
                     paddle_started = time.perf_counter()
                     try:
+                        image_path = os.path.join(tmp, "paddle-page-1.png")
+                        image.save(image_path, format="PNG")
                         self._limit_rapidocr_image(
                             image_path, "PREOP_PADDLEOCR_MAX_SIDE_LEN", 1600)
                         paddle_text = self._rapidocr_clean_text(
                             paddle_reader.read_page(image_path))
-                    except ImportError as exc:
+                    except (ImportError, paddle_reader.PaddleReaderUnavailable) as exc:
                         self._paddleocr_unavailable = True
-                        log.info("PaddleOCR не установлен: %s", exc)
+                        log.info("PaddleOCR недоступен: %s", exc)
                     except Exception as exc:
                         log.warning("PaddleOCR для изображения: %s: %s",
                                     type(exc).__name__, exc)
@@ -1112,6 +1114,8 @@ class TextExtractor:
                 if need_vlm:
                     vlm_started = time.perf_counter()
                     try:
+                        image_path = os.path.join(tmp, "vlm-page-1.png")
+                        image.save(image_path, format="PNG")
                         self._limit_rapidocr_image(image_path, "PREOP_VLM_MAX_SIDE_LEN", 1600)
                         vlm_text = self._rapidocr_clean_text(vlm_reader.read_page(image_path))
                     except Exception as exc:

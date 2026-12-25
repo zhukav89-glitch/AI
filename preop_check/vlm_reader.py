@@ -6,8 +6,10 @@
 отклоняются: изображения пациентов не должны покидать хост.
 """
 import base64
+import ipaddress
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -56,6 +58,16 @@ def _validate_local_url(url: str) -> str:
             "VLM должен работать локально (localhost/127.0.0.1/::1); облачный endpoint запрещён")
     if not parsed.path or parsed.path == "/":
         raise VLMConfigurationError("Укажите полный путь OpenAI-совместимого endpoint")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = {info[4][0] for info in socket.getaddrinfo(
+            parsed.hostname, port, type=socket.SOCK_STREAM)}
+    except (OSError, socket.gaierror) as exc:
+        raise VLMConfigurationError("Не удалось разрешить локальный VLM host") from exc
+    if not addresses or not all(
+            ipaddress.ip_address(address.split("%", 1)[0]).is_loopback
+            for address in addresses):
+        raise VLMConfigurationError("VLM host разрешается не в loopback-адрес")
     return url
 
 
