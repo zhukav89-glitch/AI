@@ -198,12 +198,12 @@ class Orchestrator:
                 # Второй голос нужен только там, где Tesseract нашёл показатели.
                 pages.update(int(f.source_page) for f in d.findings
                              if f.source_kind == "ocr" and f.source_page)
-                is_lab = bool(set(d.all_types) & (LAB_TYPES | {"oam"}))
-                has_missing_value = any(f.value is None and f.qualitative is None
-                                        for f in d.findings)
-                needs_recheck = ((d.doc_type is None and not d.findings)
-                                 or (is_lab and (not d.findings or has_missing_value)))
-                if needs_recheck:
+                all_types = set(d.all_types or [])
+                # Качественные инфекционные заключения не создают числовых
+                # findings, но карточка должна иметь независимую проверку.
+                if all_types & {"inf", "sif"}:
+                    pages.update(d.source_pages)
+                if d.doc_type is None and not d.findings:
                     pages.update(d.source_pages)
             if pages:
                 pages_to_recheck[file_name] = sorted(pages)
@@ -220,7 +220,7 @@ class Orchestrator:
                            message=f"{file_name}: проверяем страницы {', '.join(map(str, pages))}")
             self._log("ПЕРЕПРОВЕРКА OCR",
                       f"[{step}/{len(pages_to_recheck)}] {file_name}: "
-                      f"страницы {', '.join(map(str, pages))} — RapidOCR и OCRmyPDF")
+                      f"страницы {', '.join(map(str, pages))} — RapidOCR (OCRmyPDF только резерв)")
             self._emit_progress(
                 76 + ((step - 1) / max(1, len(pages_to_recheck))) * 4,
                 "ПОВТОРНАЯ ПРОВЕРКА OCR",
@@ -243,17 +243,22 @@ class Orchestrator:
             docs, docs_by_file = parse_all()
             retried = sum(len(extracted[name].rechecked_pages) for name in changed_pages)
             self._log("ПЕРЕПРОВЕРЕНО OCR",
-                      f"Tesseract не распознал часть данных; RapidOCR и OCRmyPDF "
-                      f"перепроверили страниц: {retried}, файлов: {len(changed_pages)}")
+                      f"RapidOCR перепроверил страниц: {retried}, файлов: {len(changed_pages)}")
 
         # 3б. PaddleOCR — только на страницах, где после первого голосования
         # остались неподтверждённые или спорные показатели (обычно 2–4 страницы,
         # а не все сканы). Это главный рычаг времени на 1 vCPU.
-        paddle_candidates = paddle_candidate_pages(docs_by_file, extracted)
+        try:
+            paddle_limit = max(0, int(os.getenv("PREOP_PADDLEOCR_MAX_PAGES", "1")))
+        except ValueError:
+            paddle_limit = 1
+        paddle_candidates = paddle_candidate_pages(
+            docs_by_file, extracted, max_pages=paddle_limit)
         if paddle_candidates:
             paddle_total = sum(len(pages) for pages in paddle_candidates.values())
             self._log("ТРЕТЬЕ ЧТЕНИЕ OCR",
-                      f"Спорных страниц для PaddleOCR: {paddle_total} из "
+                      f"PaddleOCR выборочно проверяет спорных страниц: {paddle_total} "
+                      f"(лимит {paddle_limit}) из "
                       f"{sum(1 for ed in extracted.values() for p in ed.pages if p.source in ('ocr', 'none'))} "
                       f"сканированных; остальные не отправляются")
             for step, (file_name, pages) in enumerate(paddle_candidates.items(), start=1):

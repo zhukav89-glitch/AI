@@ -125,7 +125,7 @@ class OcrCascadeTests(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertIn("135", result["report_markdown"])
         self.assertTrue(any(log["stage"] == "ПЕРЕПРОВЕРЕНО OCR"
-                            and "Tesseract не распознал" in log["detail"]
+                            and "RapidOCR перепроверил" in log["detail"]
                             for log in result["audit_log"]))
 
     def test_orchestrator_sends_finding_page_only_to_second_voice(self):

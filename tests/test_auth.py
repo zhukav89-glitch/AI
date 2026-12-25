@@ -61,7 +61,13 @@ class AuthTests(unittest.TestCase):
     def test_session_roundtrip_and_tampering(self):
         token = auth.create_session("admin", self.users_path)
         self.assertEqual(auth.verify_session(token, self.users_path), "admin")
-        tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+        # Последний base64-символ подписи содержит незначащие биты паддинга:
+        # замена только его может декодироваться в те же 32 байта. Меняем
+        # символ в середине подписи, чтобы гарантированно испортить байты HMAC.
+        prefix, signature = token.rsplit(".", 1)
+        index = 5
+        flipped = "A" if signature[index] != "A" else "B"
+        tampered = prefix + "." + signature[:index] + flipped + signature[index + 1:]
         self.assertIsNone(auth.verify_session(tampered, self.users_path))
         self.assertIsNone(auth.verify_session("not-a-token", self.users_path))
 
