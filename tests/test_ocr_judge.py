@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preop_check"))
-from ocr_judge import CHECK, ERROR, OK, judge_case, judge_page, report_section, summary
-from parser import ANALYTES, URINE_ANALYTES, DocumentParser
+from ocr_judge import CHECK, ERROR, OK, Verdict, judge_case, judge_page, report_section, summary
+from parser import ANALYTES, URINE_ANALYTES, DocumentParser, canonical_unit
 from rapid_reader import group_rows
 from text_extractor import ExtractedDoc, PageText
 from validator import validate_finding
@@ -104,8 +104,77 @@ class JudgeTests(unittest.TestCase):
         rec = {f.analyte: f.recognition for d in docs for f in d.findings}
         self.assertTrue(rec["калий"].startswith("Подтверждено"), rec)
         self.assertTrue(rec["глюкоза"].startswith("Проверить"), rec)
-        self.assertEqual((summary(vs)["confirmed"], summary(vs)["total"]), (1, 3))
+        s = summary(vs)
+        self.assertEqual((s["confirmed"], s["total"]), (1, 2))
+        self.assertEqual(s["service_total"], 1)
+        self.assertEqual(s["service_items"][0]["analyte"], "натрий")
+        self.assertFalse(s["service_items"][0]["in_report"])
         self.assertIn("не нашел", report_section(vs))
+
+    def test_ocr_unit_noise_does_not_block_confirmation(self):
+        cases = [
+            ("общий белок", ANALYTES, {
+                "tesseract": ["Общий белок 67 г/л 66-83"],
+                "rapidocr": ["Общий белок 67\nr/n\n66-83"],
+                "paddleocr": ["Общий белок 67"],
+            }),
+            ("глюкоза", ANALYTES, {
+                "tesseract": ["Глюкоза 5,23 ммоль/л 3,3-6,1"],
+                "rapidocr": ["Глюкоза 5.23\n/o\n3.3-6.1"],
+            }),
+            ("аст", ANALYTES, {
+                "tesseract": ["АСТ 19,8 ЕД/Л 0-35"],
+                "rapidocr": ["АСТ 19.8\n0-35\n0-35"],
+                "paddleocr": ["АСТ 19.8"],
+            }),
+            ("моча: лейкоциты", URINE_ANALYTES, {
+                "tesseract": ["Лейкоциты 2 кл/мкл 0-20"],
+                "rapidocr": ["Лейкоциты 2 КЛ/MКЛ 0-20"],
+            }),
+        ]
+        for name, dictionary, readings in cases:
+            with self.subTest(name=name):
+                v = judge_page(readings, dictionary)[name]
+                self.assertEqual(v.status, OK, v.reasons)
+
+    def test_canonical_unit_maps_ocr_lookalikes(self):
+        self.assertEqual(canonical_unit("r/n"), "г/л")
+        self.assertEqual(canonical_unit("ЕД/Л"), "ед/л")
+        self.assertEqual(canonical_unit("КЛ/MКЛ"), "кл/мкл")
+        self.assertEqual(canonical_unit("g/l"), "г/л")
+        self.assertIsNone(canonical_unit("/o"))
+        self.assertIsNone(canonical_unit("0-35"))
+        self.assertIsNone(canonical_unit("None"))
+
+    def test_pti_is_extracted_when_shares_line_with_prothrombin_time(self):
+        text = "Коагулограмма\nПротромбиновое время 10,2 сек 10.2-13.8 ПТИ 115.1 % 70-130"
+        d = DocumentParser().parse("coag.pdf", ExtractedDoc("coag.pdf", [
+            PageText(1, text, "ocr", 85.0, alt_text=text)]))
+        vals = {f.analyte: f for f in d.findings}
+        self.assertEqual(vals["протромбин_время"].value, 10.2)
+        self.assertEqual(vals["пти"].value, 115.1)
+        self.assertEqual(vals["пти"].unit, "%")
+        self.assertEqual((vals["пти"].ref_low, vals["пти"].ref_high), (70.0, 130.0))
+
+    def test_urine_bilirubin_is_not_duplicated_as_blood_bilirubin(self):
+        text = "Общий анализ крови\nОбщий анализ мочи\nБилирубин отрицательно\nЛейкоциты 2 кл/мкл 0-20"
+        d = DocumentParser().parse("mixed.pdf", ExtractedDoc("mixed.pdf", [
+            PageText(1, text, "ocr", 80.0, alt_text=text)]))
+        self.assertIn("oam", d.all_types)
+        uri = [f for f in d.findings if f.analyte == "моча: билирубин"]
+        self.assertEqual(len(uri), 1)
+        self.assertEqual(uri[0].qualitative, "отрицательно")
+        self.assertFalse([f for f in d.findings if f.analyte == "билирубин"])
+
+    def test_service_items_are_not_in_confirmation_denominator(self):
+        report = Verdict("основной", 1, OK)
+        service = Verdict("пти", 1, CHECK, ["основной разбор показатель не нашел"],
+                          in_report=False)
+        s = summary([report, service])
+        self.assertEqual((s["total"], s["confirmed"], s["service_total"]), (1, 1, 1))
+        text = report_section([report, service])
+        self.assertIn("1 из 1 (100%)", text)
+        self.assertIn("Служебные показатели вне основной таблицы", text)
 
     def test_same_engine_twice_is_downgraded(self):
         docs, _ = self.case("Биохимический анализ крови\nКалий 4,5 3,5-5,1", None)

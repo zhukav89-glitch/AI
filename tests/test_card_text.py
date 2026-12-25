@@ -121,6 +121,41 @@ class CardTextTests(unittest.TestCase):
         self.assertIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)})[0], "- ВИЧ"))
         self.assertNotIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)}, rapid=s)[0], "- ВИЧ"))
 
+    def test_found_blood_group_is_copied_to_card(self):
+        grp = ("Группа крови\nB(III)\nРезус-фактор: D- положительный\n"
+               "Фенотип: C;c;e;e; Kell: -\n"
+               "Аллоиммунные антиэритроцитарные антитела: не обнаружены\n"
+               "Дата взятия материала: 24.04.2026\n")
+        text, _ = run({"grp.pdf": ("text_layer", grp)})
+        row = line(text, "- Группа крови, резус-фактор")
+        self.assertIn("Группа крови: B(III)", row)
+        self.assertIn("Резус-фактор: D- положительный", row)
+        self.assertIn("Аллоиммунные антитела: не обнаружены", row)
+        self.assertNotIn("[ВНЕСТИ ВРУЧНУЮ]", row)
+
+    def test_ecg_rhythm_and_hr_are_copied_without_conclusion(self):
+        ecg = ("ЭЛЕКТРОКАРДИОГРАФИЯ\nДата исследования: 24.04.2026\n"
+               "Ритм: синусовый.\nЧастота сокращений: 84 уд/мин.\n")
+        text, checks = run({"ecg.pdf": ("text_layer", ecg)})
+        row = line(text, "- ЭКГ от 24.04.2026")
+        self.assertIn("Ритм: синусовый", row)
+        self.assertIn("ЧСС: 84", row)
+        self.assertNotIn("[ВНЕСТИ ВРУЧНУЮ]", row)
+        self.assertFalse(any("раздел «Заключение» не найден" in c for c in checks.splitlines()))
+
+    def test_therapist_conclusion_has_no_service_plan(self):
+        ter = ("Прием (осмотр, консультация) врача-терапевта первичный\n"
+               "Дата осмотра: 24.04.2026\n"
+               "Толерантность к оперативному лечению: противопоказаний не выявлено, мазок в работе.\n"
+               "Заключение: ) Определение фенотипа по антигенам.\n"
+               "Лечение: Немедикаментозное лечение: Режим: Амбулаторный.\n")
+        text, _ = run({"ter.pdf": ("text_layer", ter)})
+        row = line(text, "- Осмотр терапевта от 24.04.2026")
+        self.assertIn("Толерантность к оперативному лечению", row)
+        self.assertIn("мазок в работе", row)
+        self.assertNotIn("Определение фенотипа", row)
+        self.assertNotIn("Амбулаторный", row)
+
     def test_hiv_in_anamnesis_is_not_a_result(self):
         t, _ = run({"a.pdf": ("text_layer", TER + "АНАМНЕЗ ЖИЗНИ: ВИЧ, гепатит В отрицательно")})
         self.assertIn("- ВИЧ: НЕ ПРЕДСТАВЛЕН", t)
