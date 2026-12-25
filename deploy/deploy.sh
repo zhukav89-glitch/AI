@@ -55,43 +55,57 @@ if paddle_ready; then
   echo "PaddleOCR already installed in $PADDLE_VENV: $("$PADDLE_VENV/bin/python" -m pip show paddleocr | awk '/^Version:/{print $2}')"
 else
   echo "Preparing $PADDLE_VENV (Python 3.13 + PaddleOCR)..."
-  PY313="$(command -v python3.13 2>/dev/null || true)"
-  if [[ -z "$PY313" || ! -x "$PY313" ]]; then
-    echo "python3.13 not found; installing uv-managed Python 3.13..."
-    if .venv/bin/python -m pip install --quiet --disable-pip-version-check uv; then
-      UV="$PWD/.venv/bin/uv"
-      if [[ -x "$UV" ]]; then
-        install -d -m 0755 /opt/paddleocr-python
-        if UV_PYTHON_INSTALL_DIR=/opt/paddleocr-python "$UV" python install 3.13; then
-          PY313="$(UV_PYTHON_INSTALL_DIR=/opt/paddleocr-python "$UV" python find 3.13 2>/dev/null | tail -n 1)"
+  # OpenCV/PaddlePaddle требуют системные libGL/libgomp/libglib, которых нет
+  # в минимальном образе VPS. Ставим их до проверки импорта.
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "Installing system libraries required by PaddleOCR (libGL, libgomp)..."
+    apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      libgl1 libgomp1 || echo "WARNING: libgl1/libgomp1 install failed" >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      libglib2.0-0t64 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      --no-install-recommends libglib2.0-0 || true
+  fi
+  if [[ -x "$PADDLE_VENV/bin/python" ]] && "$PADDLE_VENV/bin/python" -c \
+       'import sys; assert sys.version_info[:2] == (3, 13)' >/dev/null 2>&1; then
+    echo "Reusing existing Python 3.13 venv $PADDLE_VENV"
+  else
+    PY313="$(command -v python3.13 2>/dev/null || true)"
+    if [[ -z "$PY313" || ! -x "$PY313" ]]; then
+      echo "python3.13 not found; installing uv-managed Python 3.13..."
+      if .venv/bin/python -m pip install --quiet --disable-pip-version-check uv; then
+        UV="$PWD/.venv/bin/uv"
+        if [[ -x "$UV" ]]; then
+          install -d -m 0755 /opt/paddleocr-python
+          if UV_PYTHON_INSTALL_DIR=/opt/paddleocr-python "$UV" python install 3.13; then
+            PY313="$(UV_PYTHON_INSTALL_DIR=/opt/paddleocr-python "$UV" python find 3.13 2>/dev/null | tail -n 1)"
+          fi
         fi
       fi
+    fi
+    if [[ -n "$PY313" && -x "$PY313" ]]; then
+      echo "PaddleOCR interpreter: $("$PY313" --version 2>&1)"
+      if [[ -d "$PADDLE_VENV" ]]; then
+        rm -rf -- "$PADDLE_VENV"
+      fi
+      "$PY313" -m venv "$PADDLE_VENV" || echo "WARNING: could not create $PADDLE_VENV" >&2
+    else
+      echo "WARNING: Python 3.13 unavailable; PaddleOCR not installed" >&2
     fi
   fi
-  if [[ -n "$PY313" && -x "$PY313" ]]; then
-    echo "PaddleOCR interpreter: $("$PY313" --version 2>&1)"
-    if [[ -d "$PADDLE_VENV" ]]; then
-      rm -rf -- "$PADDLE_VENV"
-    fi
-    if "$PY313" -m venv "$PADDLE_VENV"; then
-      "$PADDLE_VENV/bin/python" -m pip install --disable-pip-version-check --upgrade pip || true
-      if "$PADDLE_VENV/bin/python" -m pip install --disable-pip-version-check \
-           paddlepaddle==3.3.1 paddleocr==3.8.0; then
-        if "$PADDLE_VENV/bin/python" -c \
-             "import paddleocr, paddle; print('PaddleOCR import OK', paddleocr.__version__)"; then
-          chmod -R a+rX "$PADDLE_VENV"
-          echo "PaddleOCR installed in $PADDLE_VENV"
-        else
-          echo "WARNING: PaddleOCR import check failed" >&2
-        fi
-      else
-        echo "WARNING: PaddleOCR pip install failed; continuing without the optional reader" >&2
-      fi
-    else
-      echo "WARNING: could not create $PADDLE_VENV" >&2
-    fi
+  if [[ -x "$PADDLE_VENV/bin/python" ]] && ! "$PADDLE_VENV/bin/python" -c \
+       'import paddleocr, paddle' >/dev/null 2>&1; then
+    echo "Installing PaddleOCR packages into $PADDLE_VENV..."
+    "$PADDLE_VENV/bin/python" -m pip install --disable-pip-version-check --upgrade pip || true
+    "$PADDLE_VENV/bin/python" -m pip install --disable-pip-version-check \
+      paddlepaddle==3.3.1 paddleocr==3.8.0 || \
+      echo "WARNING: PaddleOCR pip install failed" >&2
+  fi
+  if paddle_ready; then
+    chmod -R a+rX "$PADDLE_VENV"
+    echo "PaddleOCR import OK in $PADDLE_VENV: $("$PADDLE_VENV/bin/python" -m pip show paddleocr | awk '/^Version:/{print $2}')"
   else
-    echo "WARNING: Python 3.13 unavailable; PaddleOCR not installed" >&2
+    echo "WARNING: PaddleOCR import check failed; continuing without the optional reader" >&2
   fi
 fi
 free -h || true
