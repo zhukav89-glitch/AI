@@ -1143,12 +1143,18 @@ class TextExtractor:
                        if self._paddleocr_reader_enabled() and not self._paddleocr_unavailable
                        else [])
         if need_paddle:
+            # На VPS 2 ГБ RapidOCR worker и модели PaddleOCR одновременно не
+            # помещаются: освобождаем RapidOCR перед запуском PaddleOCR.
+            self._stop_rapidocr_worker()
+            self._release_unused_memory()
             paddle_started = time.perf_counter()
             try:
                 paddle = self._paddleocr_candidates(pdf, need_paddle)
             finally:
                 self.stats["paddleocr_seconds"] += time.perf_counter() - paddle_started
                 self.stats["paddleocr_pages"] += len(need_paddle)
+                self._stop_paddleocr_worker()
+                self._release_unused_memory()
         else:
             paddle = {}
         self._release_unused_memory()
@@ -1264,6 +1270,8 @@ class TextExtractor:
                         self.stats["rapidocr_seconds"] += time.perf_counter() - rapid_started
                         self.stats["rapidocr_pages"] += 1
                 if need_paddle:
+                    self._stop_rapidocr_worker()
+                    self._release_unused_memory()
                     paddle_started = time.perf_counter()
                     try:
                         image_path = os.path.join(tmp, "paddle-page-1.png")
@@ -1282,6 +1290,8 @@ class TextExtractor:
                     finally:
                         self.stats["paddleocr_seconds"] += time.perf_counter() - paddle_started
                         self.stats["paddleocr_pages"] += 1
+                        self._stop_paddleocr_worker()
+                        self._release_unused_memory()
                 if need_vlm:
                     vlm_started = time.perf_counter()
                     try:
