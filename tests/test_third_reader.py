@@ -115,6 +115,18 @@ class ThirdReaderJudgeTests(unittest.TestCase):
             {"scan.pdf": [part]}, {"scan.pdf": doc})
         self.assertEqual(candidates, {"scan.pdf": [1]})
 
+    def test_paddle_page_budget_prefers_fewest_unresolved_items(self):
+        doc = ExtractedDoc("scan.pdf", [
+            PageText(1, "МНО 0,94\nАЧТВ 24,56\nФибриноген 2", "ocr", 85.0),
+            PageText(2, "Калий 3,8 ммоль/л", "ocr", 85.0),
+        ])
+        findings = [types.SimpleNamespace(source_kind="ocr", source_page=1),
+                    types.SimpleNamespace(source_kind="ocr", source_page=2)]
+        part = types.SimpleNamespace(findings=findings)
+        candidates = ocr_judge.paddle_candidate_pages(
+            {"scan.pdf": [part]}, {"scan.pdf": doc}, max_pages=1)
+        self.assertEqual(candidates, {"scan.pdf": [2]})
+
     def test_two_independent_readers_confirm_when_third_is_invalid(self):
         verdict = ocr_judge.judge_page({
             "tesseract": ["Калий 42 ммоль/л 3,5-5,1"],

@@ -226,13 +226,15 @@ def _paddle_could_help(verdict: Verdict) -> bool:
     return False
 
 
-def paddle_candidate_pages(docs_by_file: dict, extracted: dict) -> dict:
+def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
+                           max_pages: int = 0) -> dict:
     """Выбрать 1-based страницы с неподтверждёнными/спорными показателями.
 
     Вызывается после Tesseract и RapidOCR/OCRmyPDF, но до PaddleOCR:
     PaddleOCR обрабатывает только эти страницы, а не весь пакет сканов.
     """
     result = {}
+    ranked = []
     for file_name, parts in docs_by_file.items():
         doc = extracted.get(file_name)
         if doc is None:
@@ -263,10 +265,21 @@ def paddle_candidate_pages(docs_by_file: dict, extracted: dict) -> dict:
             verdicts = {}
             for urine, dictionary in ((False, ANALYTES), (True, URINE_ANALYTES)):
                 verdicts.update(judge_page(readings, dictionary, file_name, page_num))
-            if any(_paddle_could_help(v) for v in verdicts.values()):
+            score = sum(1 for v in verdicts.values() if _paddle_could_help(v))
+            if score:
                 selected.append(page_num)
+                # Меньше неразрешённых пунктов — выше шанс, что один проход
+                # PaddleOCR реально закроет пробел (и дешевле проверить).
+                ranked.append((score, file_name, page_num))
         if selected:
             result[file_name] = selected
+    if max_pages and max_pages > 0 and len(ranked) > max_pages:
+        keep = {(file_name, page_num) for _, file_name, page_num
+                in sorted(ranked, key=lambda item: (item[0], item[1], item[2]))[:max_pages]}
+        result = {file_name: [page_num for page_num in pages
+                              if (file_name, page_num) in keep]
+                  for file_name, pages in result.items()}
+        result = {file_name: pages for file_name, pages in result.items() if pages}
     return result
 
 
