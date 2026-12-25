@@ -572,7 +572,7 @@ Tesseract в несколько проходов; по замеру на реа�
 вызовы OCR в одном задании дают ровно один запуск модели, что шум в stdout
 модели не ломает протокол и что worker закрывается даже при ошибке обработки.
 
-### Третий читатель: PaddleOCR и локальный VLM (версии 1.26–1.28)
+### Третий читатель: PaddleOCR и локальный VLM (версии 1.26–1.29)
 
 Оба движка необязательны и не входят в `requirements.txt`: на VPS с 1 ГБ RAM
 базовый контур продолжает работать на Tesseract, RapidOCR и OCRmyPDF.
@@ -599,7 +599,12 @@ Tesseract в несколько проходов; по замеру на реа�
   `predict` падает с `NotImplementedError: ConvertPirAttribute2RuntimeAttribute
   not support`. `deploy.sh` после проверки импорта запускает короткий runtime
   smoke-test (`deploy/paddleocr-smoke.py`) на синтетическом изображении от
-  имени пользователя `preop`; результат виден в логе деплоя.
+  имени пользователя `preop`; результат виден в логе деплоя. На VPS 2 ГБ
+  используются облегчённые модели `PP-OCRv5_mobile_det` и
+  `cyrillic_PP-OCRv5_mobile_rec` без textline-orientation; RapidOCR worker
+  останавливается до запуска PaddleOCR, а PaddleOCR worker освобождается после
+  своего прохода. Это исключает одновременное нахождение двух моделей в памяти
+  (без этого ядро убивало PaddleOCR worker по OOM).
 - **Локальный VLM-аудитор** (`vlm_reader.py`) — только OpenAI-совместимый
   `/v1/chat/completions` на `localhost`/`127.0.0.1`/`::1`. Настройка:
   `PREOP_VLM_URL=http://127.0.0.1:11434/v1/chat/completions`,

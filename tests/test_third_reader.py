@@ -81,6 +81,8 @@ class PaddleReaderTests(unittest.TestCase):
         self.assertIsInstance(engine, FakePaddleOCR)
         self.assertIs(captured.get("enable_mkldnn"), False)
         self.assertEqual(captured.get("cpu_threads"), 1)
+        self.assertEqual(captured.get("text_detection_model_name"), "PP-OCRv5_mobile_det")
+        self.assertFalse(captured.get("use_textline_orientation"))
 
     def test_engine_texts_accept_paddle_and_vlm_without_touching_tesseract(self):
         ex = TextExtractor(Settings(storage_dir=tempfile.mkdtemp()))

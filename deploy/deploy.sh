@@ -27,14 +27,6 @@ fi
 
 cd "$APP_DIR"
 
-# Ops diagnostics: show the previous PaddleOCR worker errors from journald.
-# Temporary block; remove after the runtime cause is fixed.
-echo "=== PaddleOCR runtime diagnostics (previous service run) ==="
-journalctl -u "$SERVICE" -n 500 --no-pager \
-  | grep -Ei 'paddle|worker|out of memory|killed|traceback' \
-  | tail -80 || true
-echo "=== end PaddleOCR runtime diagnostics ==="
-
 for cmd in python3 tesseract curl systemctl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Required command is missing: $cmd" >&2
