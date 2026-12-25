@@ -16,6 +16,9 @@ Environment=PREOP_HISTORY_DB=/var/lib/preop-check/history/history.sqlite3
 Environment=TESSERACT_CMD=/usr/bin/tesseract
 Environment=MAX_PDF_PAGES=30
 Environment=PREOP_OCR_CACHE_DIR=/var/lib/preop-check/storage/.ocr-cache
+# При первом запуске RBAC повышает существующего пользователя admin до роли
+# администратора, только если активного администратора ещё нет.
+Environment=PREOP_BOOTSTRAP_ADMIN=admin
 EnvironmentFile=/etc/preop-check/auth.env
 ExecStart=/opt/preop-check/.venv/bin/python /opt/preop-check/preop_check/server.py
 Restart=on-failure

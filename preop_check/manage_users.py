@@ -7,6 +7,7 @@
   python preop_check/manage_users.py set-password врач --name "Иванова А. И."
   printf '%s\n' 'новый-пароль' | python preop_check/manage_users.py set-password admin --password-stdin
   python preop_check/manage_users.py list-users
+  python preop_check/manage_users.py set-role doctor doctor
   python preop_check/manage_users.py delete-user имя
 """
 from __future__ import annotations
@@ -19,9 +20,13 @@ from pathlib import Path
 
 from auth import (
     DEFAULT_USERS_FILE,
+    ROLE_LABELS,
+    ROLES,
     hash_password,
+    is_active,
     load_users,
     normalize_username,
+    role_of,
     save_users,
     utc_now_iso,
     validate_password,
@@ -74,7 +79,11 @@ def cmd_set_password(args: argparse.Namespace) -> None:
         "password_hash": hash_password(password),
     })
     entry.setdefault("created_at", utc_now_iso())
-    entry.setdefault("role", "user")
+    if args.role:
+        entry["role"] = args.role
+    else:
+        entry.setdefault("role", "user")
+    entry.setdefault("active", True)
     entry["password_changed_at"] = utc_now_iso()
     users[username] = entry
     save_users(users, path)
@@ -107,7 +116,36 @@ def cmd_list_users(args: argparse.Namespace) -> None:
         return
     for username in sorted(users):
         item = users[username]
-        print("{}\t{}".format(username, item.get("display_name", "")))
+        role = role_of(item)
+        print("{}\t{}\t{}\t{}".format(
+            username, item.get("display_name", ""), ROLE_LABELS[role],
+            "активен" if is_active(item) else "заблокирован"))
+
+
+def cmd_set_role(args: argparse.Namespace) -> None:
+    username = normalize_username(args.username)
+    path = _users_path(args)
+    users = _load(path)
+    entry = users.get(username)
+    if not isinstance(entry, dict):
+        raise SystemExit("Пользователь не найден: " + username)
+    old_role = role_of(entry)
+    if old_role == args.role:
+        print("Роль уже установлена: {} ({})".format(username, ROLE_LABELS[args.role]))
+        return
+    if old_role == "admin" and is_active(entry) and args.role != "admin":
+        active_admins = sum(1 for item in users.values()
+                            if isinstance(item, dict) and is_active(item)
+                            and role_of(item) == "admin")
+        if active_admins <= 1:
+            raise SystemExit("Нельзя понизить последнего активного администратора")
+    entry = dict(entry)
+    entry["role"] = args.role
+    entry["role_changed_at"] = utc_now_iso()
+    users[username] = entry
+    save_users(users, path)
+    print("Роль {} изменена: {} → {}".format(
+        username, ROLE_LABELS[old_role], ROLE_LABELS[args.role]))
 
 
 def main() -> None:
@@ -121,6 +159,7 @@ def main() -> None:
     p_set.add_argument("--name", help="отображаемое имя")
     p_set.add_argument("--password-stdin", action="store_true",
                        help="прочитать пароль из stdin (для автоматизации)")
+    p_set.add_argument("--role", choices=ROLES, help="роль (для нового пользователя; по умолчанию user)")
     p_set.set_defaults(func=cmd_set_password)
 
     p_del = sub.add_parser("delete-user", help="удалить пользователя")
@@ -129,6 +168,11 @@ def main() -> None:
 
     p_list = sub.add_parser("list-users", help="показать пользователей")
     p_list.set_defaults(func=cmd_list_users)
+
+    p_role = sub.add_parser("set-role", help="назначить роль пользователя (служебная команда администратора сервера)")
+    p_role.add_argument("username")
+    p_role.add_argument("role", choices=ROLES)
+    p_role.set_defaults(func=cmd_set_role)
 
     args = parser.parse_args()
     args.func(args)

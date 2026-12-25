@@ -26,6 +26,27 @@ DEFAULT_USERS_FILE = "/var/lib/preop-check/auth/users.json"
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
 _USERS_LOCK = threading.RLock()
 
+ROLES = ("admin", "doctor", "user", "auditor")
+ROLE_LABELS = {
+    "admin": "Администратор",
+    "doctor": "Врач",
+    "user": "Пользователь",
+    "auditor": "Аудитор",
+}
+PERMISSIONS = frozenset({
+    "analysis:run",
+    "history:own",
+    "history:read_all",
+    "admin:users",
+    "audit:read",
+})
+ROLE_PERMISSIONS = {
+    "admin": frozenset(PERMISSIONS),
+    "doctor": frozenset({"analysis:run", "history:own", "history:read_all"}),
+    "user": frozenset({"analysis:run", "history:own"}),
+    "auditor": frozenset({"history:own", "history:read_all", "audit:read"}),
+}
+
 
 class UsernameTaken(ValueError):
     """Логин уже занят другим пользователем."""
@@ -33,6 +54,41 @@ class UsernameTaken(ValueError):
 
 class InvalidPassword(ValueError):
     """Неверный текущий пароль."""
+
+
+class LastAdminError(ValueError):
+    """Операция оставила бы систему без активного администратора."""
+
+
+class SelfLockoutError(ValueError):
+    """Администратор не может заблокировать собственную учётную запись."""
+
+
+def normalize_role(role: Optional[str]) -> str:
+    value = str(role or "user").strip().lower()
+    return value if value in ROLE_PERMISSIONS else "user"
+
+
+def role_of(entry) -> str:
+    if isinstance(entry, str):
+        return normalize_role(entry)
+    if not isinstance(entry, dict):
+        return "user"
+    return normalize_role(entry.get("role"))
+
+
+def permissions_for(role_or_entry) -> frozenset:
+    return ROLE_PERMISSIONS[role_of(role_or_entry)]
+
+
+def has_permission(role_or_entry, permission: str) -> bool:
+    return permission in permissions_for(role_or_entry)
+
+
+def is_active(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return bool(entry.get("active", True)) and not bool(entry.get("disabled", False))
 
 
 def utc_now_iso() -> str:
@@ -118,7 +174,10 @@ def authenticate(username: str, password: str,
     valid = verify_password(password, encoded)
     if not entry or not valid:
         return None
-    return {"username": normalized, "display_name": entry.get("display_name") or normalized}
+    if not is_active(entry):
+        return None
+    return {"username": normalized, "display_name": entry.get("display_name") or normalized,
+            "role": role_of(entry)}
 
 
 def normalize_username(username: str) -> str:
@@ -194,9 +253,12 @@ def save_users(users: Dict[str, dict], path: Optional[Path] = None) -> None:
 
 
 def create_user(username: str, password: str, display_name: Optional[str] = None,
-                path: Optional[Path] = None) -> dict:
-    """Создаёт нового пользователя с ролью user. Возвращает безопасные поля."""
+                path: Optional[Path] = None, role: str = "user") -> dict:
+    """Создаёт пользователя с допустимой ролью. Возвращает безопасные поля."""
     normalized = validate_username(username)
+    role_value = str(role or "user").strip().lower()
+    if role_value not in ROLES:
+        raise ValueError("Неизвестная роль пользователя")
     name = (display_name or "").strip() or normalized
     if len(name) > 100:
         raise ValueError("Имя для отображения не должно превышать 100 символов")
@@ -210,7 +272,8 @@ def create_user(username: str, password: str, display_name: Optional[str] = None
         "display_name": name,
         "password_hash": encoded,
         "created_at": created_at,
-        "role": "user",
+        "role": role_value,
+        "active": True,
     }
     with _USERS_LOCK:
         users = load_users(path)
@@ -219,7 +282,164 @@ def create_user(username: str, password: str, display_name: Optional[str] = None
         users[normalized] = entry
         save_users(users, path)
     return {"username": normalized, "display_name": name,
-            "created_at": created_at, "role": "user"}
+            "created_at": created_at, "role": role_value, "active": True}
+
+
+def _safe_user(username: str, entry: dict) -> dict:
+    return {
+        "username": username,
+        "display_name": str(entry.get("display_name") or username),
+        "role": role_of(entry),
+        "role_label": ROLE_LABELS[role_of(entry)],
+        "active": is_active(entry),
+        "created_at": entry.get("created_at") or "",
+        "last_login_at": entry.get("last_login_at") or "",
+        "password_changed_at": entry.get("password_changed_at") or "",
+        "password_reset_at": entry.get("password_reset_at") or "",
+    }
+
+
+def list_users_safe(path: Optional[Path] = None) -> list:
+    """Список учётных записей без хэшей и прочих секретов."""
+    users = load_users(path)
+    return [_safe_user(username, entry)
+            for username, entry in sorted(users.items())
+            if isinstance(entry, dict)]
+
+
+def get_role(username: str, path: Optional[Path] = None) -> Optional[str]:
+    entry = get_user(username, path)
+    return role_of(entry) if entry else None
+
+
+def mark_login(username: str, path: Optional[Path] = None) -> None:
+    normalized = normalize_username(username)
+    with _USERS_LOCK:
+        users = load_users(path)
+        entry = users.get(normalized)
+        if not isinstance(entry, dict) or not is_active(entry):
+            return
+        updated = dict(entry)
+        updated["last_login_at"] = utc_now_iso()
+        users[normalized] = updated
+        save_users(users, path)
+
+
+def _require_admin(actor: str, users: Dict[str, dict]) -> str:
+    normalized = normalize_username(actor)
+    entry = users.get(normalized)
+    if not isinstance(entry, dict) or not is_active(entry) or role_of(entry) != "admin":
+        raise PermissionError("Требуются права администратора")
+    return normalized
+
+
+def set_user_role(actor: str, username: str, new_role: str,
+                  path: Optional[Path] = None) -> dict:
+    """Сменить роль, не допустив исчезновения последнего активного администратора."""
+    target = normalize_username(username)
+    role_value = str(new_role or "").strip().lower()
+    if role_value not in ROLES:
+        raise ValueError("Неизвестная роль пользователя")
+    with _USERS_LOCK:
+        users = load_users(path)
+        _require_admin(actor, users)
+        entry = users.get(target)
+        if not isinstance(entry, dict) or not entry.get("password_hash"):
+            raise ValueError("Пользователь не найден")
+        old_role = role_of(entry)
+        if old_role == role_value:
+            return _safe_user(target, entry)
+        if old_role == "admin" and is_active(entry) and role_value != "admin":
+            active_admins = sum(1 for item in users.values()
+                                if isinstance(item, dict) and is_active(item)
+                                and role_of(item) == "admin")
+            if active_admins <= 1:
+                raise LastAdminError("Нельзя понизить последнего активного администратора")
+        updated = dict(entry)
+        updated["role"] = role_value
+        updated["role_changed_at"] = utc_now_iso()
+        users[target] = updated
+        save_users(users, path)
+        return _safe_user(target, updated)
+
+
+def set_user_active(actor: str, username: str, active: bool,
+                    path: Optional[Path] = None) -> dict:
+    """Заблокировать или восстановить пользователя с защитой от самоблокировки."""
+    target = normalize_username(username)
+    desired = bool(active)
+    with _USERS_LOCK:
+        users = load_users(path)
+        actor_name = _require_admin(actor, users)
+        entry = users.get(target)
+        if not isinstance(entry, dict) or not entry.get("password_hash"):
+            raise ValueError("Пользователь не найден")
+        if not desired and target == actor_name:
+            raise SelfLockoutError("Нельзя заблокировать собственную учётную запись")
+        if not desired and is_active(entry) and role_of(entry) == "admin":
+            other_admins = sum(1 for name, item in users.items()
+                               if name != target and isinstance(item, dict)
+                               and is_active(item) and role_of(item) == "admin")
+            if other_admins == 0:
+                raise LastAdminError("Нельзя заблокировать последнего активного администратора")
+        updated = dict(entry)
+        updated["active"] = desired
+        if desired:
+            updated.pop("disabled_at", None)
+            updated.pop("disabled_by", None)
+        else:
+            updated["disabled_at"] = utc_now_iso()
+            updated["disabled_by"] = actor_name
+        users[target] = updated
+        save_users(users, path)
+        return _safe_user(target, updated)
+
+
+def admin_reset_password(actor: str, username: str, new_password: str,
+                         path: Optional[Path] = None) -> dict:
+    """Сбросить пароль пользователя; прежние сессии становятся недействительны."""
+    target = normalize_username(username)
+    with _USERS_LOCK:
+        users = load_users(path)
+        actor_name = _require_admin(actor, users)
+        entry = users.get(target)
+        if not isinstance(entry, dict) or not entry.get("password_hash"):
+            raise ValueError("Пользователь не найден")
+        validate_password(new_password, target)
+        now = utc_now_iso()
+        updated = dict(entry)
+        updated["password_hash"] = hash_password(new_password)
+        updated["password_changed_at"] = now
+        updated["password_reset_at"] = now
+        updated["password_reset_by"] = actor_name
+        users[target] = updated
+        save_users(users, path)
+        return _safe_user(target, updated)
+
+
+def bootstrap_admin_from_env(path: Optional[Path] = None) -> Optional[str]:
+    """Явно назначить первого администратора из PREOP_BOOTSTRAP_ADMIN.
+
+    Выполняется только если в файле ещё нет ни одного активного администратора
+    и указанный пользователь уже существует и активен.
+    """
+    username = normalize_username(os.getenv("PREOP_BOOTSTRAP_ADMIN", ""))
+    if not username:
+        return None
+    with _USERS_LOCK:
+        users = load_users(path)
+        if any(isinstance(item, dict) and is_active(item) and role_of(item) == "admin"
+               for item in users.values()):
+            return None
+        entry = users.get(username)
+        if not isinstance(entry, dict) or not entry.get("password_hash") or not is_active(entry):
+            return None
+        updated = dict(entry)
+        updated["role"] = "admin"
+        updated["role_changed_at"] = utc_now_iso()
+        users[username] = updated
+        save_users(users, path)
+        return username
 
 
 def change_password(username: str, current_password: str, new_password: str,
@@ -277,7 +497,7 @@ def _password_stamp(entry: dict) -> str:
 def create_session(username: str, path: Optional[Path] = None) -> str:
     username = (username or "").strip().lower()
     entry = get_user(username, path)
-    if not entry:
+    if not entry or not is_active(entry):
         raise ValueError("Пользователь не найден")
     now = int(time.time())
     payload = {
@@ -311,7 +531,7 @@ def verify_session(token: str, path: Optional[Path] = None) -> Optional[str]:
         if int(payload.get("iat", 0)) > now + 300:
             return None
         entry = get_user(username, path)
-        if not entry:
+        if not entry or not is_active(entry):
             return None
         if not hmac.compare_digest(str(payload.get("pwv") or ""), _password_stamp(entry)):
             return None

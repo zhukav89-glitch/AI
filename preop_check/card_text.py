@@ -346,7 +346,8 @@ class CardTextBuilder:
                     extra.append(f"- {title}: НЕ ПРЕДСТАВЛЕН")
                 continue
             d, res = hit
-            sure = d.source == "text_layer" or self._rapid(d, rx) == res
+            sure = (d.source == "text_layer" or self._rapid(d, rx) == res
+                    or self._paddle(d, rx) == res)
             self._date_check(title, d)
             self._expired(title, d.exam_date, typ)
             if res == "pos":
@@ -361,9 +362,15 @@ class CardTextBuilder:
         return [f"- {', '.join(t)} от {_d(when)}: {word}" for (when, word), t in groups.items()] + extra
 
     def _rapid(self, d, rx) -> Optional[str]:
+        return self._engine_marker(d, rx, "rapidocr")
+
+    def _paddle(self, d, rx) -> Optional[str]:
+        return self._engine_marker(d, rx, "paddleocr")
+
+    def _engine_marker(self, d, rx, engine: str) -> Optional[str]:
         ed = self.extracted.get(d.name.split(" [стр.")[0])
         texts = [t for p in (ed.pages if ed else []) if p.page in d.source_pages
-                 for t in (getattr(p, "engine_texts", None) or {}).get("rapidocr", [])]
+                 for t in (getattr(p, "engine_texts", None) or {}).get(engine, [])]
         return self._marker("\n".join(texts), rx) if texts else None
 
     # --- группа крови, протоколы ------------------------------------------
