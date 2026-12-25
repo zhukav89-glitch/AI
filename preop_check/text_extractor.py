@@ -11,10 +11,13 @@ import logging
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -108,8 +111,33 @@ class TextExtractor:
         self._osd_rotation = 0
         self._osd_valid = False
         self._min_accept_confidence: Optional[float] = None
+        self._rapidocr_inprocess_ok: Optional[bool] = None
+        self._rapidocr_worker = None
+        self._rapidocr_temp_home: Optional[str] = None
+        self._rapidocr_worker_disabled = False
+        self.reset_stats()
         if pytesseract and settings and settings.tesseract_cmd:
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+
+    def reset_stats(self) -> None:
+        """Сбросить счётчики и разрешить повторную проверку движков на новом задании."""
+        self._rapidocr_inprocess_ok = None
+        self._rapidocr_worker_disabled = False
+        self.stats = {
+            "rapidocr_seconds": 0.0,
+            "ocrmypdf_seconds": 0.0,
+            "rapidocr_pages": 0,
+            "ocrmypdf_pages": 0,
+            "rapidocr_worker_starts": 0,
+            "rapidocr_worker_pages": 0,
+            "rapidocr_inprocess_pages": 0,
+            "rapidocr_cli_pages": 0,
+            "cache_hits": 0,
+        }
+
+    def timing_summary(self) -> Dict[str, float]:
+        return {key: (round(value, 3) if isinstance(value, float) else int(value))
+                for key, value in self.stats.items()}
 
     def _emit(self, event_type: str, **data) -> None:
         """Сообщает наблюдателю о странице/этапе; сбой наблюдателя не критичен."""
@@ -224,6 +252,7 @@ class TextExtractor:
             cache_key = self._cache_key(data)
             cached = self._cache_load(cache_key, name) if cache_key else None
             if cached is not None:
+                self.stats["cache_hits"] += 1
                 self._emit("log", level="success", stage="КЭШ OCR",
                            message=f"{name}: текст уже распознан ранее — взят из локального кэша, страниц {len(cached.pages)}")
                 self._activity("Кэш OCR", len(cached.pages), len(cached.pages),
@@ -427,19 +456,163 @@ class TextExtractor:
     def _rapidocr_clean_text(text: str) -> str:
         return "\n".join(line.strip() for line in (text or "").splitlines() if line.strip())
 
+    def _rapidocr_environment(self) -> dict:
+        """Постоянный кэш моделей RapidOCR между заданиями."""
+        env = os.environ.copy()
+        cache_dir = str(getattr(self.settings, "ocr_cache_dir", "") or "")
+        if cache_dir:
+            home = os.path.join(cache_dir, "rapidocr-home")
+        else:
+            if not self._rapidocr_temp_home:
+                self._rapidocr_temp_home = tempfile.mkdtemp(prefix="preop-rapidocr-home-")
+            home = self._rapidocr_temp_home
+        cache_home = os.path.join(home, "cache")
+        try:
+            os.makedirs(cache_home, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(home, 0o700)
+                os.chmod(cache_home, 0o700)
+        except OSError as exc:
+            log.warning("RapidOCR: не удалось создать кэш моделей %s: %s", cache_home, exc)
+        env["HOME"] = home
+        env["XDG_CACHE_HOME"] = cache_home
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
+
+    @staticmethod
+    def _rapidocr_worker_command(exe: str) -> List[str]:
+        return [exe, "--worker"]
+
+    def _start_rapidocr_worker(self, exe: str, env: dict):
+        if self._rapidocr_worker_disabled:
+            return None
+        try:
+            proc = subprocess.Popen(
+                self._rapidocr_worker_command(exe),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+            )
+        except Exception as exc:
+            log.warning("RapidOCR worker не запущен: %s: %s", type(exc).__name__, exc)
+            self._rapidocr_worker_disabled = True
+            return None
+        self._rapidocr_worker = proc
+        self.stats["rapidocr_worker_starts"] += 1
+        log.info("RapidOCR: запущен переиспользуемый процесс")
+        return proc
+
+    def _stop_rapidocr_worker(self) -> None:
+        proc = self._rapidocr_worker
+        self._rapidocr_worker = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+        except Exception as exc:
+            log.debug("RapidOCR worker: ошибка остановки: %s", exc)
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        """Освободить процесс RapidOCR после завершения обработки задания."""
+        self._stop_rapidocr_worker()
+        if self._rapidocr_temp_home:
+            shutil.rmtree(self._rapidocr_temp_home, ignore_errors=True)
+            self._rapidocr_temp_home = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _rapidocr_worker_read(self, exe: str, image_path: str, env: dict) -> Optional[str]:
+        if self._rapidocr_worker_disabled:
+            return None
+        proc = self._rapidocr_worker
+        if proc is None or proc.poll() is not None:
+            proc = self._start_rapidocr_worker(exe, env)
+            if proc is None:
+                self._rapidocr_worker_disabled = True
+                return None
+        try:
+            proc.stdin.write(os.path.abspath(image_path) + "\n")
+            proc.stdin.flush()
+            answers: queue.Queue = queue.Queue(maxsize=1)
+
+            def read_answer():
+                try:
+                    answers.put(("line", proc.stdout.readline()))
+                except Exception as exc:
+                    answers.put(("error", exc))
+
+            threading.Thread(target=read_answer, name="preop-rapidocr-stdout",
+                             daemon=True).start()
+            try:
+                kind, payload = answers.get(timeout=self.RAPIDOCR_TIMEOUT)
+            except queue.Empty:
+                log.warning("RapidOCR worker: превышен таймаут %s сек (%s)",
+                            self.RAPIDOCR_TIMEOUT, os.path.basename(image_path))
+                self._stop_rapidocr_worker()
+                self._rapidocr_worker_disabled = True
+                return None
+            if kind == "error":
+                raise payload
+            line = payload
+            if not line:
+                raise RuntimeError("процесс закрыл канал")
+            response = json.loads(line)
+            if not response.get("ok"):
+                log.warning("RapidOCR worker не прочитал %s: %s",
+                            os.path.basename(image_path), response.get("error"))
+                return None
+            self.stats["rapidocr_worker_pages"] += 1
+            return self._rapidocr_clean_text(str(response.get("text") or ""))
+        except Exception as exc:
+            log.warning("RapidOCR worker недоступен: %s: %s", type(exc).__name__, exc)
+            self._stop_rapidocr_worker()
+            self._rapidocr_worker_disabled = True
+            return None
+
     def _rapidocr_read_page(self, exe: Optional[str], image_path: str,
                             tmp: str, env: dict) -> str:
-        """Прочитать страницу через rapid_reader; внешний CLI — только резерв."""
-        try:
-            text = self._rapidocr_clean_text(rapid_reader.read_page(image_path))
-            if text:
+        """rapid_reader в процессе → переиспользуемый worker → разовый CLI."""
+        if self._rapidocr_inprocess_ok is not False:
+            try:
+                text = self._rapidocr_clean_text(rapid_reader.read_page(image_path))
+                self._rapidocr_inprocess_ok = True
+                self.stats["rapidocr_inprocess_pages"] += 1
                 return text
-        except ImportError as exc:
-            log.debug("RapidOCR rapid_reader недоступен: %s", exc)
-        except Exception as exc:
-            log.warning("RapidOCR rapid_reader, %s: %s: %s",
-                        os.path.basename(image_path), type(exc).__name__, exc)
+            except ImportError as exc:
+                self._rapidocr_inprocess_ok = False
+                log.debug("RapidOCR rapid_reader недоступен: %s", exc)
+            except Exception as exc:
+                log.warning("RapidOCR rapid_reader, %s: %s: %s",
+                            os.path.basename(image_path), type(exc).__name__, exc)
         if exe:
+            worker_text = self._rapidocr_worker_read(exe, image_path, env)
+            if worker_text is not None:
+                return worker_text
+            self.stats["rapidocr_cli_pages"] += 1
             return self._rapidocr_text_from_file(exe, image_path, tmp, env)
         return ""
 
@@ -474,11 +647,7 @@ class TextExtractor:
                    message=f"{self._current_name}: RapidOCR проверяет страниц: {total}")
         try:
             with tempfile.TemporaryDirectory(prefix="preop-rapidocr-") as tmp:
-                env = os.environ.copy()
-                env["HOME"] = tmp
-                env["XDG_CACHE_HOME"] = os.path.join(tmp, "cache")
-                env["PYTHONIOENCODING"] = "utf-8"
-                os.makedirs(env["XDG_CACHE_HOME"], exist_ok=True)
+                env = self._rapidocr_environment()
                 for position, index in enumerate(page_indices):
                     self._activity("RapidOCR — второе чтение", position, total,
                                    current_page=index + 1,
@@ -682,11 +851,27 @@ class TextExtractor:
         need_rapid = [i for i in pending
                       if not (doc.pages[i].engine_texts or {}).get("rapidocr")]
         self._release_unused_memory()
-        rapid = self._rapidocr_candidates(pdf, need_rapid) if need_rapid else {}
+        if need_rapid:
+            rapid_started = time.perf_counter()
+            try:
+                rapid = self._rapidocr_candidates(pdf, need_rapid)
+            finally:
+                self.stats["rapidocr_seconds"] += time.perf_counter() - rapid_started
+                self.stats["rapidocr_pages"] += len(need_rapid)
+        else:
+            rapid = {}
         self._release_unused_memory()
         ocr_pages = [i for i in pending if ocr_all or doc.pages[i].source == "none"
                      or self._is_poor(doc.pages[i])]
-        ocr = self._ocrmypdf_candidates(pdf, ocr_pages) if ocr_pages else {}
+        if ocr_pages:
+            ocr_started = time.perf_counter()
+            try:
+                ocr = self._ocrmypdf_candidates(pdf, ocr_pages)
+            finally:
+                self.stats["ocrmypdf_seconds"] += time.perf_counter() - ocr_started
+                self.stats["ocrmypdf_pages"] += len(ocr_pages)
+        else:
+            ocr = {}
         changed = 0
         for index in pending:
             page = doc.pages[index]
@@ -751,13 +936,10 @@ class TextExtractor:
             if page.page not in doc.rechecked_pages:
                 doc.rechecked_pages.append(page.page)
             return
+        rapid_started = time.perf_counter()
         try:
             with tempfile.TemporaryDirectory(prefix="preop-rapidocr-") as tmp:
-                env = os.environ.copy()
-                env["HOME"] = tmp
-                env["XDG_CACHE_HOME"] = os.path.join(tmp, "cache")
-                env["PYTHONIOENCODING"] = "utf-8"
-                os.makedirs(env["XDG_CACHE_HOME"], exist_ok=True)
+                env = self._rapidocr_environment()
                 image_path = os.path.join(tmp, "page-1.png")
                 image = Image.open(_io.BytesIO(data)).convert("RGB")
                 image.save(image_path, format="PNG")
@@ -766,6 +948,9 @@ class TextExtractor:
             self._record_engine_texts(doc, 0, rapid_text=text, mark_rechecked=True)
         except Exception as exc:
             log.warning("RapidOCR fallback для изображения: %s: %s", type(exc).__name__, exc)
+        finally:
+            self.stats["rapidocr_seconds"] += time.perf_counter() - rapid_started
+            self.stats["rapidocr_pages"] += 1
 
     # ---------- Изображение ----------
     def _from_image(self, name: str, data: bytes) -> ExtractedDoc:

@@ -6,6 +6,13 @@
   rapidocr-ru IMAGE
   rapidocr-ru --scores IMAGE
   rapidocr-ru --json IMAGE
+  rapidocr-ru --worker
+
+Режим --worker читает пути к изображениям по одному в строке из stdin и
+отвечает JSON-строками {"ok": true, "text": "..."} либо
+{"ok": false, "error": "..."} в stdout. Модель загружается один раз на весь
+процесс, поэтому один экземпляр обрабатывает все страницы задания без
+повторной инициализации ONNX Runtime.
 
 На VPS с 1 ГБ RAM размер входного изображения ограничен 1600 px по большей
 стороне (PREOP_RAPIDOCR_MAX_SIDE_LEN): это заметно снижает пик памяти ONNX
@@ -16,25 +23,55 @@ import json
 import os
 import sys
 
-from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
-
 MAX_SIDE_LEN = int(os.getenv("PREOP_RAPIDOCR_MAX_SIDE_LEN", "1600"))
-PARAMS = {
-    "Global.log_level": "warning",
-    "Global.max_side_len": MAX_SIDE_LEN,
-    "Rec.lang_type": LangRec.CYRILLIC,
-    "Rec.ocr_version": OCRVersion.PPOCRV5,
-    "Rec.model_type": ModelType.MOBILE,
-}
+
+
+def _make_engine():
+    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+    params = {
+        "Global.log_level": "warning",
+        "Global.max_side_len": MAX_SIDE_LEN,
+        "Rec.lang_type": LangRec.CYRILLIC,
+        "Rec.ocr_version": OCRVersion.PPOCRV5,
+        "Rec.model_type": ModelType.MOBILE,
+    }
+    return RapidOCR(params=params)
+
+
+def _serve_worker() -> int:
+    """Обрабатывать страницы в одном процессе с общей загруженной моделью."""
+    # stdout — только протокол. Всё, что печатают библиотека и ONNX Runtime,
+    # уводим в stderr, чтобы служебный вывод не ломал JSON-строки.
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    engine = _make_engine()
+    for line in sys.stdin:
+        path = line.strip()
+        if not path:
+            continue
+        try:
+            result = engine(path)
+            payload = {"ok": True, "text": "\n".join(str(text) for text in (result.txts or ()))}
+        except Exception as exc:  # ошибка одной страницы не завершает worker
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        protocol.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        protocol.flush()
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="RapidOCR Russian (Cyrillic PP-OCRv5 mobile, CPU)")
-    parser.add_argument("image", help="путь к изображению (PNG/JPG)")
+    parser.add_argument("image", nargs="?", help="путь к изображению (PNG/JPG)")
     parser.add_argument("--scores", action="store_true", help="показать уверенность распознавания")
     parser.add_argument("--json", action="store_true", help="вывести полный JSON RapidOCR")
+    parser.add_argument("--worker", action="store_true",
+                        help="читать пути страниц из stdin и отвечать JSON-строками")
     args = parser.parse_args()
-    engine = RapidOCR(params=PARAMS)
+    if args.worker:
+        return _serve_worker()
+    if not args.image:
+        parser.error("требуется путь к изображению или --worker")
+    engine = _make_engine()
     result = engine(args.image)
     if args.json:
         payload = result.to_json()
