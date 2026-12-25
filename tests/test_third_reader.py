@@ -39,6 +39,17 @@ class _FakeModernPaddle:
         }]
 
 
+STUB_PADDLEOCR = "\n".join([
+    "class PaddleOCR:",
+    "    def __init__(self, **kwargs):",
+    "        print('noise from paddle init')",
+    "    def predict(self, image):",
+    "        return [{'rec_texts': ['Калий 4,5 ммоль/л 3,5-5,1', 'Натрий 140 ммоль/л 136-145'],",
+    "                 'rec_boxes': [[10, 10, 200, 30], [10, 60, 200, 80]]}]",
+    "",
+])
+
+
 class PaddleReaderTests(unittest.TestCase):
     def tearDown(self):
         paddle_reader._engine = None
@@ -117,6 +128,29 @@ class ThirdReaderJudgeTests(unittest.TestCase):
 
 
 class ExtractorThirdReaderTests(unittest.TestCase):
+    @unittest.skipIf(text_extractor.pymupdf is None, "PyMuPDF не установлен")
+    def test_external_python313_worker_is_used_for_paddleocr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "stub"
+            (stub / "paddleocr").mkdir(parents=True)
+            (stub / "paddleocr" / "__init__.py").write_text(STUB_PADDLEOCR, encoding="utf-8")
+            pdf = text_extractor.pymupdf.open()
+            pdf.new_page()
+            ex = TextExtractor(Settings(storage_dir=tmp, ocr_cache_dir=str(Path(tmp) / "cache")))
+            ex._paddleocr_python = lambda: sys.executable
+            ex._paddleocr_inprocess_ok = False
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(stub) + os.pathsep + env.get("PYTHONPATH", "")
+            try:
+                with mock.patch.dict(os.environ, {"PYTHONPATH": env["PYTHONPATH"]}, clear=False):
+                    results = ex._paddleocr_candidates(pdf, [0])
+            finally:
+                ex.close()
+                pdf.close()
+        self.assertEqual(results[0], "Калий 4,5 ммоль/л 3,5-5,1\nНатрий 140 ммоль/л 136-145")
+        self.assertEqual(ex.stats["paddleocr_worker_starts"], 1)
+        self.assertEqual(ex.stats["paddleocr_worker_pages"], 1)
+
     @unittest.skipIf(text_extractor.pymupdf is None, "PyMuPDF не установлен")
     def test_pdf_extraction_records_paddle_and_vlm_without_changing_tesseract(self):
         pdf = text_extractor.pymupdf.open()
