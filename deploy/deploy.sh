@@ -43,6 +43,21 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.txt
 
+# PaddleOCR — необязательный третий OCR-читатель. На VPS с 1 ГБ RAM он тяжёлый,
+# но установка изолирована в .venv приложения и проверяется до перезапуска.
+echo "Python runtime: $(.venv/bin/python --version 2>&1)"
+if .venv/bin/python -c "import paddleocr, paddle" >/dev/null 2>&1; then
+  echo "PaddleOCR already installed: $(.venv/bin/python -m pip show paddleocr | awk '/^Version:/{print $2}')"
+else
+  echo "Installing PaddleOCR (paddlepaddle + paddleocr)..."
+  if .venv/bin/python -m pip install --disable-pip-version-check paddlepaddle paddleocr; then
+    .venv/bin/python -c "import paddleocr, paddle; print('PaddleOCR import OK')"
+  else
+    echo "WARNING: PaddleOCR install failed; continuing without the optional reader" >&2
+  fi
+fi
+free -h || true
+
 install -d -m 0755 -o root -g root "$DATA_DIR"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage"
 install -d -m 0700 -o "$APP_USER" -g "$APP_GROUP" "$DATA_DIR/storage/.ocr-cache"
