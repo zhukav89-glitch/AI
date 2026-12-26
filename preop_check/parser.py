@@ -84,6 +84,7 @@ DOC_TYPES = {
     "urol": {"title": "Осмотр уролога",         "terms": {"уролог": 8}},
     "travm": {"title": "Осмотр травматолога-ортопеда", "terms": {"травматолог": 8, "ортопед": 6}},
     "anes": {"title": "Осмотр анестезиолога",  "terms": {"анестезиолог": 15, "наркоз": 3}},
+    "oft":  {"title": "Осмотр офтальмолога",   "terms": {"офтальмолог": 8, "профиль: офтальмология": 12}},
     "oak":  {"title": "ОАК (развернутый)",     "terms": {"общий анализ крови": 3, "гематокрит": 2, "лейкоцит": 1, "гемоглобин": 1}},
     "oam":  {"title": "ОАМ",                   "terms": {"общий анализ мочи": 3, "микроскопия осадка мочи": 3, "удельный вес": 1}},
     "bio":  {"title": "Биохимия крови",        "terms": {"биохимический анализ крови": 3, "билирубин": 1, "креатинин": 1, "мочевин": 1}},
@@ -163,11 +164,11 @@ ANALYTES: Dict[str, Dict] = {
     "калий":        {"rx": r"(?:калий|K\+)", "plaus": (1.5, 8.0)},
     "натрий":       {"rx": r"(?:натрий|Na\+)", "plaus": (100, 175)},
     "хлор":         {"rx": r"хлор", "plaus": (80, 130)},
-    "ачтв":         {"rx": r"(?:АЧТВ|АПТВ)", "plaus": (10, 150)},
+    "ачтв":         {"rx": r"(?:АЧТВ|АПТВ|активированное\s+частичное\s+тромбопластиновое)", "plaus": (10, 150)},
     "протромбин_время": {"rx": r"протромбиновое время", "plaus": (5, 60)},
     "антитромбин":  {"rx": r"антитромбин", "plaus": (10, 200)},
-    "пти":          {"rx": r"(?:процент протромбина|\bПТИ\b|протромбиновое отношение по|протромбинов(?:ый|ого)\s*(?:индекс)?)", "plaus": (30, 200)},
-    "мно":          {"rx": r"международное нормализованное|\b[МM][НH][ОO]\b", "plaus": (0.2, 10)},
+    "пти":          {"rx": r"(?:процент протромбина|\bПТИ\b|протромбиновое отношение по|протромбинов(?:ый|ого)\s*(?:индекс)?|протромбин\s*\(?\s*по\s+квику)", "plaus": (30, 200)},
+    "мно":          {"rx": r"международн\w*\s+нормализованн\w*|\b[МM][НH][ОO]\b", "plaus": (0.2, 10)},
     "фибриноген":   {"rx": r"фибриноген", "plaus": (0.3, 20)},
     "d_димер":      {"rx": r"[DД]-димер", "plaus": (0.0, 20000)},
     "пса":          {"rx": r"(?:ПСА|PSA)", "plaus": (0.0, 1000)},
@@ -178,16 +179,22 @@ ANALYTES: Dict[str, Dict] = {
 # Общий анализ мочи: отдельный словарь, чтобы «гемоглобин в моче» не стал
 # гемоглобином крови. Значение может быть качественным («отрицательно»).
 URINE_ANALYTES: Dict[str, Dict] = {
-    "моча: pH":            {"rx": r"^\W*pH\b", "plaus": (4.0, 9.5)},
+    "моча: pH":            {"rx": r"(?:^\W*pH\b|\bpH\b|рН|водородн\w*\s+ионов)", "plaus": (4.0, 9.5)},
     "моча: удельный вес":  {"rx": r"удельный вес|относ\w*\s+плотност", "plaus": (1.000, 1.050)},
-    "моча: белок":         {"rx": r"белок", "plaus": (0, 20)},
+    "моча: белок":         {"rx": r"бел(?:ок|ка)", "plaus": (0, 20)},
     "моча: глюкоза":       {"rx": r"глюкоз|^\W*гл\w{1,3}[зж]ог?а\b", "plaus": (0, 60)},
-    "моча: кетоны":        {"rx": r"кетон", "plaus": (0, 20)},
-    "моча: билирубин":     {"rx": r"билиру", "plaus": (0, 200)},
+    "моча: кетоны":        {"rx": r"кетон\w*(?:\s+тел\w*)?", "plaus": (0, 20)},
+    "моча: билирубин":     {"rx": r"билиру\w*", "plaus": (0, 200)},
     "моча: гемоглобин":    {"rx": r"гемоглобин|^\W*кро[вк]ь", "plaus": (0, 1000)},
-    "моча: нитриты":       {"rx": r"нитрит", "plaus": (0, 100)},
+    "моча: уробилиноген":  {"rx": r"уробилиноген", "plaus": (0, 200)},
+    "моча: аскорбиновая кислота": {"rx": r"аскорбинов\w*(?:\s+кислот\w*)?", "plaus": (0, 100)},
+    "моча: нитриты":       {"rx": r"нитрит\w*", "plaus": (0, 100)},
     "моча: лейкоциты":     {"rx": r"лейкоцит", "plaus": (0, 10000)},
     "моча: эритроциты":    {"rx": r"эритроцит", "plaus": (0, 10000)},
+    "моча: эпителиальные клетки": {"rx": r"эпителиальн\w*(?:\s+клетк\w*)?", "plaus": (0, 100)},
+    "моча: цилиндры":      {"rx": r"цилиндр", "plaus": (0, 100)},
+    "моча: бактерии":      {"rx": r"бактери", "plaus": (0, 100000)},
+    "моча: соли":          {"rx": r"неорганическ\w+\s+осадок|кристалл\w*", "plaus": (0, 100)},
 }
 # OCR часто печатает «Не» латиницей («He обнаружено») и путает «о» с «с»/«0»
 # («He сбнаружено»); слово бывает обрезано краем ячейки («Не обнаруж»).
@@ -215,7 +222,7 @@ def _canon_qual(q: str) -> str:
 _UNIT_LOOKALIKES = str.maketrans({
     "a": "а", "b": "в", "c": "с", "d": "д", "e": "е", "g": "г",
     "h": "н", "k": "к", "l": "л", "m": "м", "o": "о", "p": "р",
-    "t": "т", "x": "х", "y": "у",
+    "t": "т", "x": "х", "y": "у", "r": "г",
 })
 _CANONICAL_UNITS = {
     "ммоль/л": "ммоль/л",
@@ -400,7 +407,47 @@ def _without_denials(text: str) -> str:
 class DocumentParser:
     """Разбор одного документа: классификация, карточка, показатели."""
 
-    CONSULT_TYPES = {"anes", "ter", "gyn", "uzdg"}
+    CONSULT_TYPES = {"anes", "ter", "gyn", "uzdg", "oft"}
+
+    @staticmethod
+    def _secondary_ocr_texts(doc: ExtractedDoc) -> List[str]:
+        """Детерминированные дополнительные чтения страниц (без VLM-советника)."""
+        out = []
+        for page in doc.pages:
+            for engine in ("rapidocr", "paddleocr", "ocrmypdf"):
+                for text in ((page.engine_texts or {}).get(engine) or []):
+                    if text:
+                        out.append(text)
+        return out
+
+    def _infer_panel_types(self, doc: ExtractedDoc) -> List[str]:
+        """Определить панель по фактически разобранным результатам, а не только по шапке.
+
+        В ЛИС один лист часто содержит общий биохимический профиль, электролиты
+        и серологию под общим заголовком «Результат исследования». Тип только по
+        слову «сифилис» скрывал бы остальные показатели этого же листа.
+        """
+        if doc.source != "ocr":
+            return []
+        texts = []
+        for page in doc.pages:
+            texts.extend(t for t in (
+                getattr(page, "table_text", None), page.text, page.alt_text,
+                getattr(page, "alt2_text", None)) if t)
+        texts.extend(self._secondary_ocr_texts(doc))
+        measured = set()
+        for text in texts:
+            for analyte, finding in self._parse_lines(text, ANALYTES, "", 1).items():
+                if finding.value is not None or finding.qualitative:
+                    measured.add(analyte)
+        bio_core = {"глюкоза", "мочевина", "креатинин", "билирубин",
+                    "алт", "аст", "общий белок"}
+        types = []
+        if len(measured & bio_core) >= 3:
+            types.append("bio")
+        if {"калий", "натрий"} <= measured:
+            types.append("elec")
+        return types
 
     def parse_many(self, name: str, doc: ExtractedDoc) -> List[Document]:
         """Консультации сохраняем целиком; пакеты разбираем по страницам/бланкам.
@@ -703,6 +750,15 @@ class DocumentParser:
                 d.doc_type = self._classify_by_header(_flat_safe(unicodedata.normalize("NFKC", alt)))
                 if d.doc_type:
                     d.date_basis = (d.date_basis or "") + "; тип по второму чтению OCR"
+            if d.doc_type is None:
+                # Основной Tesseract-проход мог потерять шапку «Общий
+                # (клинический) анализ мочи», хотя RapidOCR/PaddleOCR её видят.
+                for secondary_text in self._secondary_ocr_texts(doc):
+                    d.doc_type = self._classify_by_header(
+                        _flat_safe(unicodedata.normalize("NFKC", secondary_text)))
+                    if d.doc_type:
+                        d.date_basis = (d.date_basis or "") + "; тип по второму чтению OCR"
+                        break
         # 4) несколько бланков ЛИС на одном листе (анализ мочи под заключением ЭКГ,
         #    сифилис + гепатиты + ВИЧ): дополнительные типы по всем чтениям OCR.
         if doc.source == "ocr" and (d.doc_type is None or d.doc_type in MULTI_BLANK_TYPES):
@@ -712,6 +768,8 @@ class DocumentParser:
                                      ("alt2", getattr(p, "alt2_text", None)),
                                      ("table", getattr(p, "table_text", None)))
                         if t and n not in getattr(p, "shared", ())]
+            readings += [unicodedata.normalize("NFKC", t)
+                         for t in self._secondary_ocr_texts(doc)]
             found = []
             for t in readings:
                 for k in self._header_types(_flat_safe(t)):
@@ -726,6 +784,25 @@ class DocumentParser:
                 # тип из второго чтения относился к соседнему бланку листа
                 d.doc_type = main_types[0]
             d.extra_types = [k for k in found if k != d.doc_type]
+        if doc.source == "ocr":
+            inferred = self._infer_panel_types(doc)
+            if inferred and d.doc_type is None:
+                d.doc_type = inferred[0]
+                d.date_basis = (d.date_basis or "") + "; тип по результатам панели"
+            elif inferred and "bio" in inferred and d.doc_type in {
+                    "sif", "inf", "elec", "oam", "stool", "ekg"}:
+                # Общая «химия» с несколькими измеренными показателями —
+                # основная панель листа; серология/электролиты остаются extra.
+                previous = d.doc_type
+                d.doc_type = "bio"
+                d.extra_types = [previous] + list(d.extra_types or [])
+                d.date_basis = (d.date_basis or "") + "; основной тип — биохимическая панель по показателям"
+            if inferred:
+                merged = list(d.extra_types or [])
+                for item in inferred:
+                    if item != d.doc_type and item not in merged:
+                        merged.append(item)
+                d.extra_types = [item for item in merged if item != d.doc_type]
         if d.doc_type:
             d.doc_title = DOC_TYPES[d.doc_type]["title"]
             if d.extra_types:
@@ -757,12 +834,15 @@ class DocumentParser:
     HEADER_PATTERNS: Dict[str, str] = {
         # ключ -> регэксп заголовочной фразы (ищем в начале документа)
         "anes": r"(?:осмотр[а]?|при[её]м)[^\n]{0,80}анестезиолог",
+        "oft":  r"(?:профиль\s*:\s*офтальмолог|(?:осмотр|при[её]м)[^\n]{0,60}офтальмолог|"
+                r"наблюдение\s+офтальмолог)",
         "ter":  r"(?:осмотр|при[её]м)[^\n]{0,80}терапевт",
         "urol": r"(?:осмотр|при[её]м)[^\n]{0,100}уролог|врач[а-яё-]*\s+уролог",
         "travm": r"травматолог|ортопед",
         "gyn":  r"(?:осмотр|при[её]м)[^\n]{0,100}гинеколог",
         "bca":  r"сосудов\s+шеи|брахиоцефальн|\bбца\b|экстракраниальн",
-        "uzdg": r"дуплексное сканирование(?!\W+(?:брахиоцеф|сосудов\s+шеи|экстракран|артерий))|уздс|\bвен\s+нижних\s+конечност",
+        "uzdg": r"дуплексное сканирование(?!\W+(?:брахиоцеф|сосудов\s+шеи|экстракран|артерий))|уздс|\bвен\s+нижних\s+конечност|"
+                r"подкожн\w+\s+вен\w*|венозн\w+\s+систем\w*|глубок\w+\s+вен\w*",
         "uzi":  r"(?:[оo©0]?рг\w{0,2}н(?:ы|ов)|\bУЗИ\W+\w+)\W+(?:малого\s*таза|брюшной\s+полости)",
         "flora": r"мазок|отделяемого\s+мочеполов",
         "stool": r"скрытую\s+кровь|кал\s+на\s+скрыт",
@@ -842,17 +922,36 @@ class DocumentParser:
     def _parse_findings(self, name: str, doc: ExtractedDoc, dictionary: Dict) -> List[Finding]:
         """Показатели по нескольким чтениям OCR одной страницы.
 
-        Чтения: таблица по ячейкам (если найдена сетка), основное, второе.
-        Значение подтверждено, если его дали хотя бы два чтения. Иначе берется
-        первое допустимое (порядок: таблица, основное, второе) со статусом «Проверить».
+        Для OCR учитываются все детерминированные чтения: варианты Tesseract
+        (основной, альтернативная предобработка, таблица по ячейкам), RapidOCR,
+        OCRmyPDF и PaddleOCR. Итоговый статус достоверности всё равно выносит
+        ``ocr_judge``: он считает семейства независимыми, а не число проходов.
+        VLM-аудит сюда не входит и основную таблицу не подтверждает.
         """
         result: List[Finding] = []
         for page in doc.pages:
-            texts = [t for t in (getattr(page, "table_text", None), page.text, page.alt_text,
-                                 getattr(page, "alt2_text", None)) if t]
             if page.source != "ocr":
-                texts = [page.text]
-            parsed = [self._parse_lines(t, dictionary, name, page.page) for t in texts]
+                readings = [("text", "text_layer", page.text)] if page.text else []
+            else:
+                readings = []
+                for label, text in (
+                        ("table", getattr(page, "table_text", None)),
+                        ("text", page.text), ("alt", page.alt_text),
+                        ("alt2", getattr(page, "alt2_text", None))):
+                    if text:
+                        readings.append((label, "tesseract", text))
+                for engine in ("rapidocr", "paddleocr", "ocrmypdf"):
+                    family = engine if engine in ("rapidocr", "paddleocr") else "tesseract"
+                    for text in ((page.engine_texts or {}).get(engine) or []):
+                        if text:
+                            readings.append((engine, family, text))
+            parsed = []
+            for label, family, text in readings:
+                found = self._parse_lines(text, dictionary, name, page.page)
+                for finding in found.values():
+                    finding._engine_reading = label
+                    finding._engine_family = family
+                parsed.append(found)
             order: List[str] = []
             for pr in parsed:
                 order += [a for a in pr if a not in order]
@@ -860,37 +959,7 @@ class DocumentParser:
                 cands = [pr[analyte] for pr in parsed if analyte in pr]
                 f = self._merge_readings(cands, dictionary[analyte].get("plaus"))
                 f.source_kind = page.source
-                if page.source == "ocr" and len(texts) < 2:
-                    f.readings = 1
                 result.append(f)
-            # ПТИ иногда отсутствует в Tesseract-тексте, но его читает
-            # RapidOCR/PaddleOCR. Вносим кандидата в основной отчёт, не ослабляя
-            # правило подтверждения: один голос останется «ПРОВЕРИТЬ», два
-            # согласных независимых голоса дадут «ПОДТВЕРЖДЕНО».
-            if (dictionary is ANALYTES and page.source == "ocr"
-                    and not any(f.analyte == "пти" for f in result)):
-                by_engine = {}
-                secondary_candidates = []
-                for engine in ("rapidocr", "paddleocr"):
-                    engine_candidates = []
-                    for secondary_text in (page.engine_texts or {}).get(engine, []) or []:
-                        parsed_secondary = self._parse_lines(
-                            secondary_text, dictionary, name, page.page)
-                        if "пти" in parsed_secondary:
-                            engine_candidates.append(parsed_secondary["пти"])
-                    if engine_candidates:
-                        secondary_candidates.extend(engine_candidates)
-                        merged_engine = self._merge_readings(
-                            engine_candidates, dictionary["пти"].get("plaus"))
-                        if merged_engine.value is not None:
-                            by_engine[engine] = round(merged_engine.value, 6)
-                if by_engine and len(set(by_engine.values())) == 1:
-                    merged_secondary = self._merge_readings(
-                        secondary_candidates, dictionary["пти"].get("plaus"))
-                    merged_secondary.source_kind = page.source
-                    if merged_secondary.value is not None:
-                        merged_secondary.readings = len(by_engine)
-                    result.append(merged_secondary)
         seen, uniq = set(), []
         for f in result:
             if f.analyte in seen:
@@ -936,19 +1005,42 @@ class DocumentParser:
             k = key(c)
             if k is not None and usable(c):
                 groups.setdefault(k, []).append(c)
-        sizes = sorted((len(g) for g in groups.values()), reverse=True)
-        best_group = max(groups.values(), key=len) if groups else []
-        # Подтверждение: не меньше двух совпавших чтений и строгое большинство
-        # (2 против 2 — не подтверждено).
-        if len(best_group) >= 2 and (len(sizes) < 2 or sizes[0] > sizes[1]):
-            # если одно из чтений дало пересчет единиц, показываем его («было → стало»)
-            f = next((m for m in best_group if m.conversion), best_group[0])
-            readings = len(best_group)
-            members = best_group
+        # Только варианты Tesseract без RapidOCR/PaddleOCR считаются по прежней
+        # схеме: два совпавших варианта предобработки подтверждают значение,
+        # а ничья 2:2 — нет. При наличии внешних семейств выбор идёт по их голосам.
+        tagged = any(getattr(c, "_engine_family", None)
+                     not in (None, "tesseract") for c in cands)
+        if tagged:
+            # При выборе значения для основной таблицы два независимых
+            # семейства важнее, чем число повторных проходов одного Tesseract.
+            def family_rank(group):
+                return (len({getattr(c, "_engine_family", None) or f"_{id(c)}"
+                             for c in group}), len(group))
+            best_group = max(groups.values(), key=family_rank) if groups else []
+            if best_group:
+                f = next((m for m in best_group if m.conversion), best_group[0])
+                # «Чтения» для валидатора — именно независимые OCR-семейства,
+                # а не число вариантов предобработки одного Tesseract.
+                readings = len({getattr(c, "_engine_family", None) or f"_{id(c)}"
+                                for c in best_group})
+                members = best_group
+            else:
+                f = sorted(voters or cands, key=lambda x: 0)[0]
+                readings, members = 1, [f]
         else:
-            usable_c = [c for c in voters if usable(c)] or [c for c in cands if usable(c)]
-            f = usable_c[0] if usable_c else cands[0]
-            readings, members = 1, [f]
+            sizes = sorted((len(g) for g in groups.values()), reverse=True)
+            best_group = max(groups.values(), key=len) if groups else []
+            # Подтверждение: не меньше двух совпавших чтений и строгое большинство
+            # (2 против 2 — не подтверждено).
+            if len(best_group) >= 2 and (len(sizes) < 2 or sizes[0] > sizes[1]):
+                # если одно из чтений дало пересчет единиц, показываем его («было → стало»)
+                f = next((m for m in best_group if m.conversion), best_group[0])
+                readings = len(best_group)
+                members = best_group
+            else:
+                usable_c = [c for c in voters if usable(c)] or [c for c in cands if usable(c)]
+                f = usable_c[0] if usable_c else cands[0]
+                readings, members = 1, [f]
         f.readings = readings
         others = [c for c in cands if c is not f and key(c) != key(f) and
                   (c.value is not None or c.qualitative)]
@@ -1002,9 +1094,19 @@ class DocumentParser:
 
     def _parse_lines_raw(self, text: Optional[str], dictionary: Dict, fname: str, page: int) -> Dict[str, Finding]:
         found: Dict[str, Finding] = {}
+        text = text or ""
+        # OCR иногда отделяет дробную часть пробелом («1, 015», «1, 01»).
+        text = re.sub(r"(?<=\d),\s+(?=\d)", ",", text)
+        # ...или, наоборот, приклеивает единицу к дробному числу («1,01берм.»).
+        # Разделяем только число с десятичной частью, чтобы не превратить
+        # «1О5» (буква О вместо нуля) в число.
+        text = re.sub(r"(\d[.,]\d+)(?=[A-Za-zА-Яа-яЁё])", r"\1 ", text)
+        # Лабораторные стрелки повышен/понижен не являются частью значения,
+        # но не должны мешать разбору числа и единицы.
+        text = re.sub(r"(?<=\d)\s*[↑↓]\s*(?=$|\s|[|,;%]|[A-Za-zА-Яа-яЁё])", "", text)
         # «134*»: звездочкой лаборатория отмечает отклонение; «10*9/л» не трогаем
         lines = [re.sub(r"(?<=\d)\*+(?=\s|$|[|\]])(?!\s*(?:9|12)\s*/)", "", l).strip()
-                 for l in (text or "").splitlines()]
+                 for l in text.splitlines()]
         lines = [l for l in lines if l]
         for i, line in enumerate(lines):
             for analyte, spec in dictionary.items():
@@ -1044,7 +1146,9 @@ class DocumentParser:
         tail = re.sub(r"^[\s|:;_\-—–'‘’‚“”„°\"«»,.~`*\[\]/\\]+", " ", tail)
         # Одиночный мусорный знак OCR между названием и значением («АПТВ (AYTB) В 21.6»,
         # «Нитриты у ‚ отрицательно»): убираем 1–2 буквы, только если за ними идет
-        # значение. Слово «не» в «не обнаружено» не трогаем.
+        # значение. Слово «не» в «не обнаружено» не трогаем. Длинные названия
+        # вроде «кетоновых тел» должны поглощаться rx показателя, а не этим
+        # эвристическим циклом: иначе можно принять «Беременные 2 триместр» за значение.
         for _ in range(2):
             if re.match(r"^\s*(?:-?\d|" + QUALITATIVE_RX.pattern + ")", tail, re.I):
                 break
@@ -1093,11 +1197,31 @@ class DocumentParser:
         value_line, unit_line, ref_line = None, None, None
         for w in window:
             wl = w.strip()
-            if any(re.search(a["rx"], wl, re.I) for a in dictionary.values()):
+            if any(a != analyte and re.search(spec["rx"], wl, re.I)
+                   for a, spec in dictionary.items()):
                 break  # не заимствовать число из следующего показателя
-            if value_line is None and _NUM.match(wl):
-                value_line = wl
-                continue
+            if value_line is None:
+                # OCR RapidOCR/PaddleOCR часто печатает значение с единицей
+                # одной строкой: «3,35 r/л», «94,4 %», «24,8 cek.». Такие
+                # строки нельзя отбрасывать только потому, что это не чистое
+                # число. Хвост с цифрами (дата, степень 10^9, референс) — не единица.
+                numeric = re.match(r"^\s*(-?\d+(?:[.,]\d+)?)\s*([A-Za-zА-Яа-яЁё%/^.\s]{0,20})$", wl)
+                if numeric and not re.search(r"\d", numeric.group(2) or ""):
+                    value_line = numeric.group(1)
+                    unit_line = (numeric.group(2) or "").strip() or None
+                    continue
+                if analyte.startswith("моча:"):
+                    # Микроскопия осадка часто выводится отдельной строкой
+                    # «3-5», «6-8 10^3/л»; это результат, а не референс.
+                    urine_range = re.match(
+                        r"^\s*(\d{1,3})\s*[-–]\s*(\d{1,3})(?!\s*[.,]\d)", wl)
+                    if urine_range:
+                        lo_v, hi_v = int(urine_range.group(1)), int(urine_range.group(2))
+                        if lo_v <= hi_v:
+                            f.range_value = (lo_v, hi_v)
+                            f.value_raw = f"{lo_v}-{hi_v}"
+                            f.qualitative = f"{lo_v}-{hi_v} в п/зр"
+                            return f
             if value_line is not None and unit_line is None and \
                re.match(r"^[a-zA-Zа-яА-ЯёЁ/№^%\d\s.х*-]+$", wl) and not _NUM.match(wl):
                 unit_line = wl

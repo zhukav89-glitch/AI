@@ -15,7 +15,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
-from parser import ANALYTES, URINE_ANALYTES, DocumentParser, Finding, _is_negative
+from parser import ANALYTES, URINE_ANALYTES, LAB_TYPES, DocumentParser, Finding, _is_negative
 
 OK, CHECK, ERROR = "ПОДТВЕРЖДЕНО", "ПРОВЕРИТЬ", "ОШИБКА"
 
@@ -151,6 +151,15 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
                 if (_norm_unit(vlm_finding.unit) and _norm_unit(fs[0].unit)
                         and _norm_unit(vlm_finding.unit) != _norm_unit(fs[0].unit)):
                     reasons.append(f"{fam}: другие единицы — {vlm_finding.unit}")
+            # Внутренняя вариативность одного Tesseract (основной проход
+            # против табличной предобработки) — повод для проверки, но не
+            # вето, когда три независимых семейства уже дали одно значение.
+            # Например, табличный Tesseract + RapidOCR + PaddleOCR = 76,
+            # а основной Tesseract ошибочно прочитал «9810». Два семейства
+            # без третьего по-прежнему оставляют такую строку в «Проверить».
+            if (len(fs) >= 3 and len({_key(f) for f in fs}) == 1):
+                reasons = [r for r in reasons
+                           if "собственные чтения расходятся" not in r]
             status = CHECK if reasons else OK
             message = reasons + (errors if status != OK else [])
         elif advisory:
@@ -170,7 +179,10 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
     """Вызывать ПОСЛЕ validate_finding. Обновляет Finding.recognition."""
     result, by_page = [], {}
     auxiliary_pages = set()
+    page_types = {}
     for d in docs:
+        for page_num in d.source_pages:
+            page_types.setdefault((d.name, page_num), set()).update(d.all_types)
         for f in d.findings:
             if f.source_kind == "ocr":
                 by_page.setdefault((d.name, f.source_page), []).append(f)
@@ -198,8 +210,12 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
         readings = {"tesseract": [t for t in (page.table_text, page.text, page.alt_text, page.alt2_text) if t]}
         readings.update(getattr(page, "engine_texts", None) or {})
         verdicts = {}
+        # На странице инфекционного заключения/осмотра нет числовых
+        # лабораторных показателей: не ищем там случайные «pH» или «глюкозу».
+        types = page_types.get((name, num), set())
+        numeric_page = not types or bool(types & (LAB_TYPES | {"oam"}))
         for urine, dic in ((False, ANALYTES), (True, URINE_ANALYTES)):
-            if not findings or any(f.analyte.startswith("моча:") == urine for f in findings):
+            if numeric_page and (not findings or any(f.analyte.startswith("моча:") == urine for f in findings)):
                 verdicts.update(judge_page(readings, dic, name, num))
         for f in findings:
             v = verdicts.get(f.analyte) or Verdict(f.analyte, num, CHECK, ["нет данных для сверки"], {}, name)
@@ -295,14 +311,15 @@ def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
             score = sum(1 for v in verdicts.values() if _paddle_could_help(v))
             if score:
                 selected.append(page_num)
-                # Меньше неразрешённых пунктов — выше шанс, что один проход
-                # PaddleOCR реально закроет пробел (и дешевле проверить).
+                # В первую очередь берём страницы с наибольшим числом
+                # неразрешённых пунктов: один дорогой проход PaddleOCR закрывает
+                # там больше пробелов. При равном счёте порядок стабилен.
                 ranked.append((score, file_name, page_num))
         if selected:
             result[file_name] = selected
     if max_pages and max_pages > 0 and len(ranked) > max_pages:
         keep = {(file_name, page_num) for _, file_name, page_num
-                in sorted(ranked, key=lambda item: (item[0], item[1], item[2]))[:max_pages]}
+                in sorted(ranked, key=lambda item: (-item[0], item[1], item[2]))[:max_pages]}
         result = {file_name: [page_num for page_num in pages
                               if (file_name, page_num) in keep]
                   for file_name, pages in result.items()}

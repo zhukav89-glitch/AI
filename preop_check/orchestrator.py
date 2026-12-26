@@ -257,9 +257,12 @@ class Orchestrator:
         # остались неподтверждённые или спорные показатели (обычно 2–4 страницы,
         # а не все сканы). Это главный рычаг времени на 1 vCPU.
         try:
-            paddle_limit = max(0, int(os.getenv("PREOP_PADDLEOCR_MAX_PAGES", "1")))
+            # До четырёх самых проблемных страниц за задание: PaddleOCR даёт
+            # независимое подтверждение и восстанавливает значения, которые
+            # Tesseract/RapidOCR прочитали частично или с мусором таблицы.
+            paddle_limit = max(0, int(os.getenv("PREOP_PADDLEOCR_MAX_PAGES", "4")))
         except ValueError:
-            paddle_limit = 1
+            paddle_limit = 4
         paddle_candidates = paddle_candidate_pages(
             docs_by_file, extracted, max_pages=paddle_limit)
         # Кэш уже содержит результаты своего OCR-прохода. Не добавляем к нему

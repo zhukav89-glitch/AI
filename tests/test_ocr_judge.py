@@ -105,13 +105,15 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(rec["калий"].startswith("Подтверждено"), rec)
         self.assertTrue(rec["глюкоза"].startswith("Проверить"), rec)
         s = summary(vs)
-        self.assertEqual((s["confirmed"], s["total"]), (1, 2))
-        self.assertEqual(s["service_total"], 1)
-        self.assertEqual(s["service_items"][0]["analyte"], "натрий")
-        self.assertFalse(s["service_items"][0]["in_report"])
-        self.assertIn("не нашел", report_section(vs))
+        # Натрий прочитан только RapidOCR: он уже в основной таблице как
+        # «Проверить», а не теряется среди служебных кандидатов.
+        self.assertEqual((s["confirmed"], s["total"]), (1, 3))
+        self.assertEqual(s["service_total"], 0)
+        sodium = next(v for v in s["items"] if v["analyte"] == "натрий")
+        self.assertEqual(sodium["status"], "ПРОВЕРИТЬ")
+        self.assertEqual(sodium["values"].get("rapidocr"), "140")
 
-    def test_secondary_only_value_on_zero_finding_page_is_service_candidate(self):
+    def test_secondary_only_value_is_promoted_to_main_as_check(self):
         tess = ("Исследование системы гемостаза\n"
                 "Наименование | Результат | Ед.изм. | Норма\n"
                 "[| м№ю_ [6.82 |- [0.85:1,25 Пониж |\n")
@@ -121,15 +123,21 @@ class JudgeTests(unittest.TestCase):
         ed = ExtractedDoc("hemostasis.pdf", [page])
         docs = DocumentParser().parse_many("hemostasis.pdf", ed)
         self.assertTrue(docs)
-        self.assertTrue(all(not d.findings for d in docs))
+        # RapidOCR — равноправное чтение основной таблицы. Одиночный голос
+        # не подтверждает значение, но и не должен исчезать из неё.
+        vals = {f.analyte: f for d in docs for f in d.findings}
+        self.assertIn("мно", vals)
+        self.assertEqual(vals["мно"].value, 0.82)
         verdicts = judge_case(docs, {"hemostasis.pdf": ed})
         s = summary(verdicts)
-        self.assertEqual(s["total"], 0)
+        self.assertEqual(s["total"], 1)
         self.assertEqual(s["confirmed"], 0)
-        mho = next(v for v in s["service_items"] if v["analyte"] == "мно")
-        self.assertFalse(mho["in_report"])
+        self.assertEqual(s["service_total"], 0)
+        mho = next(v for v in s["items"] if v["analyte"] == "мно")
+        self.assertTrue(mho["in_report"])
         self.assertEqual(mho["values"].get("rapidocr"), "0.82")
-        self.assertIn("основной разбор показатель не нашел", mho["reasons"][0])
+        self.assertEqual(mho["status"], CHECK)
+        self.assertTrue(any("независимого подтверждения нет" in r for r in mho["reasons"]))
 
     def test_ocr_unit_noise_does_not_block_confirmation(self):
         cases = [

@@ -114,7 +114,7 @@ class TextExtractor:
     HIGH_CONF_CYR = 25
     # Меняется только при изменении состава/настроек OCR-движков, а не при
     # каждом релизе приложения: иначе любой бамп версии стирает весь OCR-кэш.
-    OCR_CACHE_VERSION = "1.33-quality-v3"
+    OCR_CACHE_VERSION = "1.34-quality-v4"
 
     def __init__(self, settings=None):
         self.settings = settings
