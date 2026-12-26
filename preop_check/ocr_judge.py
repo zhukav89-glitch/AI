@@ -173,6 +173,22 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
         for f in d.findings:
             if f.source_kind == "ocr":
                 by_page.setdefault((d.name, f.source_page), []).append(f)
+    # Если Tesseract не извлёк на странице ни одного показателя, вердиктов
+    # для неё раньше вообще не было: новые чтения RapidOCR/PaddleOCR,
+    # полученные при повторной проверке, в отчёт не попадали. Добавляем такую
+    # страницу как служебный кандидат (in_report=False), не меняя основной
+    # таблицы и знаменатель подтверждения.
+    for d in docs:
+        if getattr(d, "source", None) != "ocr":
+            continue
+        ed = extracted.get(d.name)
+        if ed is None:
+            continue
+        for page in ed.pages:
+            key = (d.name, page.page)
+            if (page.page in d.source_pages and key not in by_page
+                    and page.source in ("ocr", "none")):
+                by_page[key] = []
     for (name, num), findings in by_page.items():
         page = next((p for p in extracted[name].pages if p.page == num), None)
         if page is None:
@@ -181,7 +197,7 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
         readings.update(getattr(page, "engine_texts", None) or {})
         verdicts = {}
         for urine, dic in ((False, ANALYTES), (True, URINE_ANALYTES)):
-            if any(f.analyte.startswith("моча:") == urine for f in findings):
+            if not findings or any(f.analyte.startswith("моча:") == urine for f in findings):
                 verdicts.update(judge_page(readings, dic, name, num))
         for f in findings:
             v = verdicts.get(f.analyte) or Verdict(f.analyte, num, CHECK, ["нет данных для сверки"], {}, name)

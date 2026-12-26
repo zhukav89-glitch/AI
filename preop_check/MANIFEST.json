@@ -1,5 +1,5 @@
 {
- "version": "1.46",
+ "version": "1.47",
  "files": {
   "__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "analyzer.py": "e40eeadf30a1b8fbafb921d46b364ec0920ecdca88d95f65e0cb7727424b9e80",
@@ -13,14 +13,14 @@
   "settings.py": "14088831a0e1bb93ecef0b69e5cd286e16f465b08102e76ff2eba3acf2c0ca60",
   "text_extractor.py": "f9bf0e452c714af3f842cec8ea322fcd0c85a2ab54212ec9c00850cdc4a4f7e8",
   "validator.py": "18ed504735205d95a366801ba644ce1df88c8d99c544de7b37f9f2bd268083f2",
-  "version.py": "32192387bd5f57a2a176bdf75c65690f614bb0aa2205c88bcb8e46ff9e3478ba",
+  "version.py": "2e27285012ca3ac1e0c5eaac706a4d8acbf0e26bf8b091bb48c8ce546b4fa4c9",
   "auth.py": "35f104be6bb9de89a7bb6d9070417e310b28b4efcb563287b8df4e60676491a5",
   "history.py": "1dfdba52be16d937ab7f07806d760804a5314b7406662690f0e59901ed40666a",
   "monitoring.py": "44a28c84229fd54544a754d61edab9d22244d67ec102190cad76d678df921782",
   "web_pages.py": "54745fc41265f0458d1762015aa587db7299ef68bdc9165c6a9c53395bbc08a3",
   "exporters.py": "f468f6a9ca38acf609c590e18c65029eb6209d433a0f47dd137666baa0af7f32",
   "card_text.py": "d5c23c192166171a6cd2578321b9402f4d6d664ae5f8c55f729f7228f2aedaae",
-  "ocr_judge.py": "d67558941779edbac2b842fb0da71f8b1a27eca47055549fc31a7de2ad94c066",
+  "ocr_judge.py": "c921a3aa9dcbdae69f54f27be97c060681c358b5d376e8d3dba805fc7a398ec8",
   "rapid_reader.py": "79c8085a4bc646a69d6633f1a1af650c7c271a97121251ccfe33e20ac9dc487e",
   "admin_page.py": "9f9bde1549b913a3b5820e0d93500e49d77559a827c5a98287f987a06deab081",
   "paddle_reader.py": "da18baeeed9e79b20764e2caba949367cf30d5c298b601d5ffcbcbdfa46104f5",

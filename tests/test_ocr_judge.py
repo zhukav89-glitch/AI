@@ -111,6 +111,26 @@ class JudgeTests(unittest.TestCase):
         self.assertFalse(s["service_items"][0]["in_report"])
         self.assertIn("не нашел", report_section(vs))
 
+    def test_secondary_only_value_on_zero_finding_page_is_service_candidate(self):
+        tess = ("Исследование системы гемостаза\n"
+                "Наименование | Результат | Ед.изм. | Норма\n"
+                "[| м№ю_ [6.82 |- [0.85:1,25 Пониж |\n")
+        rapid = ("MHO\n0.82\n0,85:1,25\nПониж\n20.04.2026 10:15:49")
+        page = PageText(1, tess, "ocr", 91.0, alt_text=tess,
+                        engine_texts={"rapidocr": [rapid]})
+        ed = ExtractedDoc("hemostasis.pdf", [page])
+        docs = DocumentParser().parse_many("hemostasis.pdf", ed)
+        self.assertTrue(docs)
+        self.assertTrue(all(not d.findings for d in docs))
+        verdicts = judge_case(docs, {"hemostasis.pdf": ed})
+        s = summary(verdicts)
+        self.assertEqual(s["total"], 0)
+        self.assertEqual(s["confirmed"], 0)
+        mho = next(v for v in s["service_items"] if v["analyte"] == "мно")
+        self.assertFalse(mho["in_report"])
+        self.assertEqual(mho["values"].get("rapidocr"), "0.82")
+        self.assertIn("основной разбор показатель не нашел", mho["reasons"][0])
+
     def test_ocr_unit_noise_does_not_block_confirmation(self):
         cases = [
             ("общий белок", ANALYTES, {
