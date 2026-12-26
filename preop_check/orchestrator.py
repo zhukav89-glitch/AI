@@ -11,6 +11,7 @@
 import hashlib
 import inspect
 import json
+import re
 import time
 
 from version import VERSION, install_check
@@ -447,8 +448,19 @@ class Orchestrator:
                 if isinstance(raw, str):
                     raw = base64.b64decode(raw)
                 digest = hashlib.sha256(raw).hexdigest()[:16]
-                path = os.path.join(self.settings.storage_dir, case_dir,
-                                    f"{digest}_{name}")
+                # Не сохраняем исходное имя пациента/файла на диск: только
+                # псевдоним по содержимому и безопасное расширение. Исходное
+                # имя остаётся лишь в ответе текущего задания/истории.
+                ext = os.path.splitext(name)[1].lower()
+                if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+                    ext = ".bin"
+                stem = digest
+                path = os.path.join(self.settings.storage_dir, case_dir, stem + ext)
+                serial = 2
+                while os.path.exists(path):
+                    stem = f"{digest}-{serial}"
+                    path = os.path.join(self.settings.storage_dir, case_dir, stem + ext)
+                    serial += 1
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "wb") as fh:
                     fh.write(raw)

@@ -87,6 +87,10 @@ class PruneUploadsTests(unittest.TestCase):
             saved = orch._save_files([{"name": "test.pdf", "content": base64.b64encode(raw).decode()}])
             self.assertEqual(saved[0]["data"], raw)
             self.assertTrue(pathlib.Path(saved[0]["path"]).is_file())
+            stored_name = pathlib.Path(saved[0]["path"]).name
+            self.assertEqual(saved[0]["name"], "test.pdf")
+            self.assertRegex(stored_name, r"^[0-9a-f]{16}\.pdf$")
+            self.assertNotIn("test", stored_name)
             self.assertTrue((pathlib.Path(tmp) / ".preop-storage.lock").is_file())
             self.assertRegex(pathlib.Path(saved[0]["path"]).parent.name, r"^\d{8}_\d{6}$")
 
