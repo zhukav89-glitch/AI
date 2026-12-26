@@ -802,6 +802,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logging.exception("audit list error")
                 self._json(500, {"success": False, "error": "Не удалось загрузить журнал"})
+        elif path == "/api/admin/audit/verify":
+            username = self._current_user()
+            if not username:
+                self._json(401, {"success": False, "error": "Требуется авторизация"})
+                return
+            if not _can(username, "audit:read"):
+                self._json(403, {"success": False, "error": "Недостаточно прав для журнала аудита"})
+                return
+            try:
+                integrity = history_store.verify_audit_chain()
+                self._json(200, {"success": True, "integrity": integrity})
+            except Exception:
+                logging.exception("audit verify error")
+                self._json(500, {"success": False, "error": "Не удалось проверить журнал"})
         elif path.startswith("/api/analysis/"):
             username = self._current_user()
             if not username:

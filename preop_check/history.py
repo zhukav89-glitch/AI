@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -36,7 +38,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     target TEXT NOT NULL DEFAULT '',
     details_json TEXT NOT NULL DEFAULT '{}',
-    ip TEXT NOT NULL DEFAULT ''
+    ip TEXT NOT NULL DEFAULT '',
+    prev_hash TEXT NOT NULL DEFAULT '',
+    entry_hash TEXT NOT NULL DEFAULT ''
 )
 """
 
@@ -51,6 +55,7 @@ def _connect(path: Optional[Path] = None) -> sqlite3.Connection:
     connection = sqlite3.connect(str(target), timeout=15)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA + ";\n" + AUDIT_SCHEMA)
+    _ensure_audit_chain(connection)
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_requests_user_created "
         "ON requests(username, created_at DESC, id DESC)"
@@ -60,6 +65,46 @@ def _connect(path: Optional[Path] = None) -> sqlite3.Connection:
         "ON audit_log(created_at DESC, id DESC)"
     )
     return connection
+
+
+def _audit_entry_hash(row, prev_hash: str) -> str:
+    """Канонический SHA-256 звена цепи аудита (без секрета)."""
+    body = [
+        prev_hash, int(row["id"]), row["created_at"], row["actor"],
+        row["action"], row["target"], row["details_json"], row["ip"],
+    ]
+    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _ensure_audit_chain(connection: sqlite3.Connection) -> None:
+    """Добавить поля целостности к старой БД и запечатать исторические строки."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(audit_log)")}
+    changed_schema = False
+    for name in ("prev_hash", "entry_hash"):
+        if name not in columns:
+            connection.execute(
+                "ALTER TABLE audit_log ADD COLUMN " + name + " TEXT NOT NULL DEFAULT ''")
+            changed_schema = True
+    if changed_schema:
+        connection.commit()
+    if not changed_schema and connection.execute(
+            "SELECT 1 FROM audit_log WHERE entry_hash <> '' LIMIT 1").fetchone():
+        return
+    rows = connection.execute(
+        "SELECT id, created_at, actor, action, target, details_json, ip, "
+        "prev_hash, entry_hash FROM audit_log ORDER BY id"
+    ).fetchall()
+    if rows and not any(row["entry_hash"] for row in rows):
+        # Однократная миграция: связываем уже существующие записи в цепь.
+        prev = ""
+        with connection:
+            for row in rows:
+                digest = _audit_entry_hash(row, prev)
+                connection.execute(
+                    "UPDATE audit_log SET prev_hash=?, entry_hash=? WHERE id=?",
+                    (prev, digest, row["id"]))
+                prev = digest
 
 
 def _safe_files(files) -> List[dict]:
@@ -248,20 +293,34 @@ def add_audit(actor: str, action: str, target: str = "",
     target = str(target or "")[:128]
     details = details if isinstance(details, dict) else {}
     safe_details = {str(key)[:64]: value for key, value in list(details.items())[:32]}
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    details_json = json.dumps(safe_details, ensure_ascii=False, default=str)
+    ip = str(ip or "")[:128]
     connection = _connect(path)
     try:
-        with connection:
-            cursor = connection.execute(
-                "INSERT INTO audit_log(created_at, actor, action, target, details_json, ip) "
-                "VALUES(?,?,?,?,?,?)",
-                (
-                    datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-                    actor, action, target,
-                    json.dumps(safe_details, ensure_ascii=False, default=str),
-                    str(ip or "")[:128],
-                ),
-            )
-            return int(cursor.lastrowid)
+        # BEGIN IMMEDIATE сериализует выбор последнего звена и вставку:
+        # иначе два параллельных запроса могли бы прочитать один prev_hash.
+        connection.execute("BEGIN IMMEDIATE")
+        prev = connection.execute(
+            "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        prev_hash = (prev["entry_hash"] if prev else "") or ""
+        cursor = connection.execute(
+            "INSERT INTO audit_log(created_at, actor, action, target, details_json, ip, "
+            "prev_hash, entry_hash) VALUES(?,?,?,?,?,?,?,?)",
+            (now, actor, action, target, details_json, ip, prev_hash, ""),
+        )
+        row = connection.execute(
+            "SELECT id, created_at, actor, action, target, details_json, ip, prev_hash "
+            "FROM audit_log WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        digest = _audit_entry_hash(row, prev_hash)
+        connection.execute("UPDATE audit_log SET entry_hash=? WHERE id=?",
+                           (digest, row["id"]))
+        connection.commit()
+        return int(row["id"])
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -302,6 +361,39 @@ def list_audit(limit: int = 200, offset: int = 0, actor: str = "",
             "ip": row["ip"],
         })
     return {"items": items, "total": int(total), "limit": limit, "offset": offset}
+
+
+def verify_audit_chain(path: Optional[Path] = None) -> Dict:
+    """Проверить внутреннюю согласованность hash-chain аудита.
+
+    Обнаруживает изменение/удаление/вставку строки в середине при условии,
+    что злоумышленник не пересчитал всю цепь. Не заменяет внешний WORM/SIEM:
+    администратор БД с ключом/кодом может переписать цепь целиком.
+    """
+    connection = _connect(path)
+    try:
+        rows = connection.execute(
+            "SELECT id, created_at, actor, action, target, details_json, ip, "
+            "prev_hash, entry_hash FROM audit_log ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+    prev = ""
+    checked = 0
+    for row in rows:
+        checked += 1
+        if not row["entry_hash"]:
+            return {"ok": False, "checked": checked, "broken_at": row["id"],
+                    "reason": "нет entry_hash"}
+        if row["prev_hash"] != prev:
+            return {"ok": False, "checked": checked, "broken_at": row["id"],
+                    "reason": "разрыв prev_hash"}
+        expected = _audit_entry_hash(row, prev)
+        if not hmac.compare_digest(expected, row["entry_hash"]):
+            return {"ok": False, "checked": checked, "broken_at": row["id"],
+                    "reason": "entry_hash не совпадает"}
+        prev = row["entry_hash"]
+    return {"ok": True, "checked": checked, "broken_at": None, "reason": ""}
 
 
 def delete_user_history(username: str, path: Optional[Path] = None) -> int:

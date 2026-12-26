@@ -281,6 +281,11 @@ class AdminHttpTests(unittest.TestCase):
         status, body, _ = self._request("/api/admin/audit?action=report.export", headers=self._headers("admin"))
         self.assertEqual(status, 200)
         self.assertGreaterEqual(json.loads(body)["total"], 1)
+        status, body, _ = self._request("/api/admin/audit/verify", headers=self._headers("auditor"))
+        self.assertEqual(status, 200)
+        integrity = json.loads(body)["integrity"]
+        self.assertTrue(integrity["ok"])
+        self.assertGreaterEqual(integrity["checked"], 1)
 
 
 if __name__ == "__main__":
