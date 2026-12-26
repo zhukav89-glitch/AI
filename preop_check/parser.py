@@ -144,7 +144,7 @@ class Document:
 # ----------------------------------------------------------------------------
 ANALYTES: Dict[str, Dict] = {
     "гемоглобин":   {"rx": r"(?:HGB|Hb\b|гемоглобин)", "plaus": (30, 250),
-                     "neg": r"средн|концентрац|гликир|содерж|в моче|ритроцит|гастро|тестин"},
+                     "neg": r"средн|гликир|содерж|в моче|ритроцит|гастро|тестин|концентрац\w*\s+гемоглобина\s+в\s+эритроцит"},
     "лейкоциты":    {"rx": r"(?:WBC|лейкоцит)", "plaus": (0.5, 100), "neg": r"в моче|формул"},
     "эритроциты":   {"rx": r"(?:RBC|эритроцит)", "plaus": (1.0, 8.0),
                      "neg": r"распредел|расй|ширин|средн|объ[её]м|в моче|оседан|эритроцитов\s*по|в эритроцит"},
@@ -298,7 +298,7 @@ def _split_blanks(text: Optional[str], force_pre: bool = False) -> List[str]:
         return [text]
     pre = text[:starts[0]]
     pre_is_doc = len(re.findall(r"[А-Яа-яЁё]", pre)) >= 60 and (
-        DocumentParser._classify_by_header(_flat(pre)) is not None or force_pre)
+        DocumentParser._classify_by_header(_flat_safe(pre)) is not None or force_pre)
     if len(starts) == 1 and not pre_is_doc:
         return [text]
     parts = [pre] if pre_is_doc else []
@@ -316,7 +316,7 @@ def _has_doc_prefix(text: Optional[str]) -> bool:
         return False
     pre = text[:m.start()]
     return len(re.findall(r"[А-Яа-яЁё]", pre)) >= 60 and \
-        DocumentParser._classify_by_header(_flat(pre)) is not None
+        DocumentParser._classify_by_header(_flat_safe(pre)) is not None
 
 
 def _words(t: Optional[str]) -> set:
@@ -377,6 +377,11 @@ def _flat(text: str) -> str:
     return re.sub(r"[ \t]*\n[ \t]*", " ", t)
 
 
+def _flat_safe(text: str) -> str:
+    """Снять переносы и анамнестические отрицания ДО классификации."""
+    return _flat(_without_denials(text or ""))
+
+
 def _without_denials(text: str) -> str:
     """Убирает анамнестические «ВИЧ/гепатиты отрицает» из классификации.
 
@@ -405,7 +410,7 @@ class DocumentParser:
         """
         if not doc.pages:
             return [self.parse(name, doc)]
-        first_flat = _flat(doc.pages[0].text)[:1500]
+        first_flat = _flat_safe(doc.pages[0].text)[:1500]
         first = self._classify_by_header(first_flat)
         if first in self.CONSULT_TYPES or (doc.pages[0].source == "text_layer"
                                             and CONSULT_RX.search(first_flat)):
@@ -466,7 +471,7 @@ class DocumentParser:
                                  and (page.source != "ocr" or (page.confidence or 0) >= 50)
                                  and len(chunks) == 1 and prev.source_pages
                                  and prev.source_pages[-1] == page.page - 1
-                                 and self._classify_by_header(_flat(unicodedata.normalize("NFKC", text))) is None
+                                 and self._classify_by_header(_flat_safe(unicodedata.normalize("NFKC", text))) is None
                                  and not re.search(r"(?:осмотр|консультац)\w*\s+(?:врача|терапевт|анестезиолог|гинеколог)",
                                                    _flat(text)[:400], re.I)
                                  # новый документ: свои данные пациента
@@ -563,7 +568,7 @@ class DocumentParser:
             # учитываем заголовочные типы только до анамнеза/рекомендаций, чтобы
             # не принять упоминание обследования за результат.
             extras = []
-            for header_type in self._header_types(_flat(prefix)):
+            for header_type in self._header_types(_flat_safe(prefix)):
                 if (header_type != part.doc_type
                         and header_type in self._ATTACHMENT_TYPES
                         and header_type not in extras):
@@ -695,7 +700,7 @@ class DocumentParser:
                             for n, t in (("alt", p.alt_text), ("alt2", getattr(p, "alt2_text", None)))
                             if t and n not in getattr(p, "shared", ()))
             if alt:
-                d.doc_type = self._classify_by_header(_flat(unicodedata.normalize("NFKC", alt)))
+                d.doc_type = self._classify_by_header(_flat_safe(unicodedata.normalize("NFKC", alt)))
                 if d.doc_type:
                     d.date_basis = (d.date_basis or "") + "; тип по второму чтению OCR"
         # 4) несколько бланков ЛИС на одном листе (анализ мочи под заключением ЭКГ,
@@ -709,10 +714,10 @@ class DocumentParser:
                         if t and n not in getattr(p, "shared", ())]
             found = []
             for t in readings:
-                for k in self._header_types(_flat(t)):
+                for k in self._header_types(_flat_safe(t)):
                     if k in MULTI_BLANK_TYPES and k not in found:
                         found.append(k)
-            main_types = [k for k in self._header_types(_flat(readings[0])) if k in MULTI_BLANK_TYPES] \
+            main_types = [k for k in self._header_types(_flat_safe(readings[0])) if k in MULTI_BLANK_TYPES] \
                 if readings else []
             if d.doc_type is None and found:
                 d.doc_type = found[0]
@@ -781,7 +786,6 @@ class DocumentParser:
     @classmethod
     def _header_types(cls, full: str) -> List[str]:
         """Все типы, чьи заголовочные фразы встречаются в тексте (по порядку)."""
-        full = _without_denials(full)
         hits = []
         for key, pat in cls.HEADER_PATTERNS.items():
             m = re.search(pat, full, re.I)
@@ -794,7 +798,6 @@ class DocumentParser:
     @classmethod
     def _classify_by_header(cls, full: str) -> Optional[str]:
         """Тип по самой ранней заголовочной фразе в первых 2000 символах."""
-        full = _without_denials(full)
         head = full[:2000]
         # Рекомендации и анамнез не являются выполненными обследованиями.
         head = re.split(r"ЖАЛОБЫ|АНАМНЕЗ|РЕКОМЕНДАЦИИ", head, maxsplit=1, flags=re.I)[0]

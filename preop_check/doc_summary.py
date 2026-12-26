@@ -116,26 +116,53 @@ def _marker_status(lines: List[str], marker_rx: str) -> Optional[str]:
     for index, line in enumerate(lines):
         if not rx.search(line):
             continue
-        window = " ".join(lines[index:index + 5])
+        # В таблицах ЛИС название теста и его результат могут разделять
+        # несколько строк единиц/референсов/даты. Смотрим шире вперёд.
+        window = " ".join(lines[index:index + 12])
         match = STATUS_RX.search(window)
         if match:
             value = _status_value(match.group(1))
             if value:
                 return value
+        # Иногда OCR-порядок обратный: сначала «Отрицательный», затем
+        # описание тест-системы с названием маркера. Берём ближайший
+        # статус выше, но только в пределах небольшого блока строк.
+        for previous in reversed(lines[max(0, index - 8):index]):
+            match = STATUS_RX.search(previous)
+            if match:
+                value = _status_value(match.group(1))
+                if value:
+                    return value
     return None
 
 
 def group_summary(text: str) -> str:
     """Группа крови, Rh, фенотип/Kell и аллоиммунные антитела."""
     parts: List[str] = []
+    group_lines = _lines(text)
     group = re.search(
         r"Группа\s+крови(?:\s*\(\d+\))?\s*(?:[:\-–—]\s*)?"
         r"([ABАВ0ОO]{1,3}\s*\(\s*[0IVXА-ЯA-Za-zivx]{1,5}\s*\))",
         text, re.I,
     )
+    if not group:
+        # Формат «Определение группы крови по системе АВ0» →
+        # «III (Bα) (третья)»: это строка результата, а не название услуги.
+        for index, line in enumerate(group_lines):
+            if not re.search(r"Определени\w*\s+группы\s+крови", line, re.I):
+                continue
+            for following in group_lines[index + 1:index + 4]:
+                match = re.search(
+                    r"\b([IVX]{1,4}\s*\(\s*[ABАВ][^)]{0,12}\)(?:\s*\([^)]{1,30}\))?)",
+                    following,
+                )
+                if match:
+                    parts.append("Группа крови: " + _clean(match.group(1)))
+                    break
+            if any(p.startswith("Группа крови:") for p in parts):
+                break
     if group:
         parts.append("Группа крови: " + _clean(group.group(1)))
-    group_lines = _lines(text)
     for index, line in enumerate(group_lines):
         match = re.match(r"Резус(?:\s*[- ]?\s*фактор|\s+принадлежность)?\b(.*)$", line, re.I)
         if not match:
@@ -147,6 +174,20 @@ def group_summary(text: str) -> str:
         if tail and len(tail) <= 70 and not re.search(r"^(?:фактор|принадлежность)$", tail, re.I):
             parts.append("Резус-фактор: " + tail)
         break
+    if not any(p.startswith("Резус-фактор:") for p in parts):
+        for index, line in enumerate(group_lines):
+            if not re.search(r"Определени\w*\s+резус\w*\s+фактор", line, re.I):
+                continue
+            for following in group_lines[index + 1:index + 3]:
+                value = _clean(following)
+                if re.search(r"положит|\(\s*\+\s*\)", value, re.I):
+                    parts.append("Резус-фактор: положительный (+)")
+                    break
+                if re.search(r"отрицат|\(\s*[-−]\s*\)", value, re.I):
+                    parts.append("Резус-фактор: отрицательный (-)")
+                    break
+            if any(p.startswith("Резус-фактор:") for p in parts):
+                break
     # В бланке сначала идёт название услуги «Определение фенотипа
     # эритроцитов по антигенам C,c,E,e,K», а уже ниже — сам результат.
     # Нельзя выдавать перечень антигенов из названия за фенотип пациента.
@@ -186,6 +227,17 @@ def group_summary(text: str) -> str:
                 break
             if phenotype_value:
                 break
+    if not phenotype_value:
+        # ЛИС: «Rh (C,D,E,c,e) - фенотипирование» → следующая строка CcDee.
+        for index, line in enumerate(group_lines):
+            if not re.search(r"фенотипирован\w*", line, re.I):
+                continue
+            if index + 1 >= len(group_lines):
+                continue
+            value = _clean(group_lines[index + 1])
+            if value and len(value) <= 40 and re.fullmatch(r"[A-Za-zА-Яа-я0-9;,\- ]+", value):
+                phenotype_value = value
+                break
     if phenotype_value:
         parts.append("Фенотип: " + phenotype_value)
     antibodies = re.search(
@@ -205,6 +257,28 @@ def group_summary(text: str) -> str:
                               if re.search(r"не\s+обнаружены", antibody_value, re.I)
                               else "не обнаружено")
         parts.append("Аллоиммунные антитела: " + antibody_value)
+    if not any(p.startswith("Аллоиммунные антитела:") for p in parts) and "kell" not in (phenotype_value or "").lower():
+        for line in group_lines:
+            match = re.match(r"^\s*Kell\b\s*[:\-–—]?\s*(.*)$", line, re.I)
+            if not match:
+                continue
+            value = _clean(match.group(1))
+            if re.search(r"отрицат|\(\s*[-−]\s*\)", value, re.I):
+                value = "отрицательный"
+            elif re.search(r"положит|\(\s*\+\s*\)", value, re.I):
+                value = "положительный"
+            if value:
+                parts.append("Kell: " + value)
+            break
+    if not any(p.startswith("Аллоиммунные антитела:") for p in parts):
+        for index, line in enumerate(group_lines):
+            if not re.search(r"проб\w*\s+кумбса|антиэритроцитарн\w*\s+антител", line, re.I):
+                continue
+            window = " ".join(group_lines[index:index + 4])
+            match = STATUS_RX.search(window)
+            if match:
+                parts.append("Проба Кумбса: " + _clean(match.group(1)))
+                break
     return "; ".join(parts)
 
 
