@@ -152,7 +152,7 @@ class CardTextTests(unittest.TestCase):
                "Дата взятия материала: 16.04.2026\n")
         new = ("Группа крови(38767)\nB(III)\nРезус фактор RH1(D)(38768)\nположительный (+)\n"
                "Дата взятия материала: 20.04.2026\n")
-        text, _ = run({"old.pdf": ("ocr", old), "new.pdf": ("text_layer", new)})
+        text, checks = run({"old.pdf": ("ocr", old), "new.pdf": ("text_layer", new)})
         row = line(text, "- Группа крови, резус-фактор")
         self.assertIn("Группа крови: B(III)", row)
         self.assertIn("Резус-фактор: положительный (+)", row)
@@ -160,6 +160,9 @@ class CardTextTests(unittest.TestCase):
         self.assertNotIn("по антигенам", row)
         self.assertIn("Аллоиммунные антитела: не обнаружено", row)
         self.assertIn("[СВЕРИТЬ]", row)
+        warning = next(x for x in checks.splitlines() if "Группа крови и резус:" in x)
+        self.assertIn("old.pdf", warning)
+        self.assertNotIn("new.pdf", warning)
 
     def test_bca_conclusion_from_continuation_page_goes_to_card(self):
         first = ("УЗИ (дуплекс) брахиоцефальных артерий\nДата исследования: 17.04.2026\n"
@@ -242,6 +245,32 @@ class CardTextTests(unittest.TestCase):
 
     def test_therapist_does_not_set_operation_diagnosis(self):
         self.assertIn("[УКАЖИТЕ ДИАГНОЗ]", run({"a.pdf": ("text_layer", TER + "Диагноз: ОРВИ в анамнезе")})[0])
+
+    def test_structured_therapist_diagnosis_chronic_and_therapy_are_extracted(self):
+        text = (TER
+                + "АНАМНЕЗ ЖИЗНИ:\n"
+                + "Хронические/перенесенные заболевания: Хр холецистит. ЖКБ, гипертоническая болезнь\n"
+                + "Получает базисную терапию: Тромбитал. Лозартан 50 мг 1 раз в сутки.\n"
+                + "ДИАГНОЗ Окончательный:\n"
+                + "(установлен на основании жалоб, анамнеза заболевания и осмотра)\n"
+                + "Основной: Код МКБ I11.9, Гипертоническая болезнь II стадии. Риск 3.\n"
+                + "Сопутствующий: Код МКБ I70.0, Атеросклероз ВСЕ; Код МКБ E66.9, Ожирение 2 степени.\n"
+                + "РЕКОМЕНДАЦИИ: контроль давления.\n")
+        card, checks = run({"therapist.pdf": ("text_layer", text)})
+        # Терапевт по-прежнему не назначает диагноз операции, но его
+        # окончательный основной диагноз не должен теряться.
+        self.assertIn("Диагноз: [УКАЖИТЕ ДИАГНОЗ]", card)
+        self.assertIn("Гипертоническая болезнь II стадии", line(card, "Сопутствующие:"))
+        self.assertIn("Атеросклероз ВСЕ", line(card, "Сопутствующие:"))
+        chronic = line(card, "Хронические заболевания:")
+        self.assertIn("Хр холецистит", chronic)
+        self.assertIn("гипертоническая болезнь", chronic)
+        self.assertNotIn("НЕ УКАЗАНО", chronic)
+        therapy = line(card, "Принимаемая терапия:")
+        self.assertIn("Тромбитал", therapy)
+        self.assertIn("Лозартан", therapy)
+        self.assertNotIn("НЕ УКАЗАНО", therapy)
+        self.assertIn("ИБС/АГ/ХСН", checks)
 
     def test_denied_disease_is_not_suggested(self):
         _, c = run({"a.pdf": ("text_layer", TER + "Хронические заболевания: Сахарный диабет отрицает")})
