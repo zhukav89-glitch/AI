@@ -121,6 +121,17 @@ class CardTextTests(unittest.TestCase):
         self.assertIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)})[0], "- ВИЧ"))
         self.assertNotIn("[СВЕРИТЬ]", line(run({"a.pdf": ("ocr", s)}, rapid=s)[0], "- ВИЧ"))
 
+    def test_infection_negative_wrapped_across_lines_is_not_positive(self):
+        s = ("Анализ крови: сифилис, ВИЧ, гепатиты" + DT
+             + "АТ к Treponema pallidum (IgG+IgM)(38812)\nне\nобнаружено\n"
+             + "ВИЧ-Комбо (АТ к HIV1/HIV2 + антиген)(59092) не\nобнаружено\n"
+             + "HBsAg (антиген вируса гепатита В) не\nобнаружено\n")
+        text, checks = run({"text-layer.pdf": ("text_layer", s)})
+        row = line(text, "- RW, ВИЧ, Гепатит В")
+        self.assertIn("не обнаружены", row)
+        self.assertNotIn("ОБНАРУЖЕНЫ", row)
+        self.assertNotIn("ОБНАРУЖЕНО", checks)
+
     def test_found_blood_group_is_copied_to_card(self):
         grp = ("Группа крови\nB(III)\nРезус-фактор: D- положительный\n"
                "Фенотип: C;c;e;e; Kell: -\n"

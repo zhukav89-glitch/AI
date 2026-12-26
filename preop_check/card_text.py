@@ -322,13 +322,17 @@ class CardTextBuilder:
             m = re.search(rx, line, re.I)
             if not m:
                 continue
-            for j, l in enumerate([line[m.end():]] + lines[i + 1: i + 4]):
-                if j and (re.search(others, l, re.I) or re.search(rx, l, re.I)):
+            # Результат может быть перенесён на следующую строку, в том числе
+            # «не» на одной строке и «обнаружено» на другой. Склеиваем окно
+            # до следующего маркера и ищем отрицание/положительность в нём.
+            window = [line[m.end():]]
+            for following in lines[i + 1: i + 4]:
+                if re.search(others, following, re.I) or re.search(rx, following, re.I):
                     break
-                r = _RESULT_RX.search(l)
-                if r:
-                    got.add(r.lastgroup)
-                    break
+                window.append(following)
+            r = _RESULT_RX.search(" ".join(window))
+            if r:
+                got.add(r.lastgroup)
         return None if not got else got.pop() if len(got) == 1 else "mixed"
 
     def _infections(self) -> List[str]:

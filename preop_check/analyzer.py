@@ -127,6 +127,19 @@ def analyze_case(docs: List[Document], rules: List[Rule],
                     sources = {c.source for c in group
                                if set(c.all_types) & set(rule.doc_types)}
                     rr.summary_source = "text_layer" if sources == {"text_layer"} else "ocr"
+                    if rule.rule_id == "BASE_1_7":
+                        # Название требования включает антитела к гепатиту C.
+                        # HIV и HBsAg сами по себе не закрывают его полностью:
+                        # отсутствие anti-HCV должно быть видно как «частично».
+                        required_markers = (
+                            ("ВИЧ", "ВИЧ:"), ("HBsAg", "HBsAg:"), ("Anti-HCV", "Anti-HCV:"),
+                        )
+                        missing_markers = [label for label, marker in required_markers
+                                           if marker not in rr.summary]
+                        if missing_markers:
+                            rr.found = f"Частично (нет: {', '.join(missing_markers)})"
+                            rr.summary += "; " + "; ".join(
+                                f"{label}: не найден" for label in missing_markers)
 
             # --- срок годности ---
             rr.date_status = _date_status(d.exam_date, surgery_date,

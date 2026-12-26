@@ -146,6 +146,14 @@ class DocSummaryTests(unittest.TestCase):
                       "Инструментальная диагностика", "Амбулаторный"):
             self.assertNotIn(noise, value)
 
+    def test_bca_conclusion_keeps_acb_and_ecst_abbreviations(self):
+        text = ("Дуплекс БЦА\nЗаключение: Атеросклероз БЦА. ACB в синусе правой ОСА "
+                "(стеноз 21-25 % по ECST). Скоростные показатели в пределах нормы.")
+        value = summarize_document("bca", text)
+        self.assertIn("ACB", value)
+        self.assertIn("ECST", value)
+        self.assertIn("стеноз 21-25 %", value)
+
 
 class TableShowsDocumentDataTests(unittest.TestCase):
     def test_data_present_even_if_expired_or_not_regulated(self):
@@ -190,6 +198,17 @@ class TableShowsDocumentDataTests(unittest.TestCase):
         # В столбце «Распознавание» теперь есть источник, а не просто «—».
         self.assertIn("Текстовый слой: не гарантия точности", rows["1.10"])
         self.assertIn("OCR: проверить по оригиналу", rows["1.9"])
+
+    def test_infection_requirement_partial_when_anti_hcv_not_found(self):
+        doc = Document("inf.pdf", doc_type="inf", text=(
+            "Анализ крови на ВИЧ\nДата взятия материала: 20.04.2026\n"
+            "Антитела к ВИЧ не обнаружено\nHBsAg не обнаружено\n"),
+            source="text_layer", exam_date=date(2026, 4, 20))
+        rule = next(r for r in BASE if r.rule_id == "BASE_1_7")
+        analysis = analyze_case([doc], [rule], date(2026, 12, 26))
+        rr = analysis.rule_results[0]
+        self.assertEqual(rr.found, "Частично (нет: Anti-HCV)")
+        self.assertIn("Anti-HCV: не найден", rr.summary)
 
 
 if __name__ == "__main__":

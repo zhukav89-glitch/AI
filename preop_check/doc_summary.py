@@ -19,7 +19,7 @@ def _clean(value) -> str:
 _LATIN_KEEP = {
     "d", "rh", "kell", "asa", "bi", "rads", "ct", "mri", "ekg",
     "igg", "iga", "igm", "hbsag", "anti", "hcv", "hbv", "hiv",
-    "ca", "he4", "roma", "psa", "c", "e", "k",
+    "ca", "he4", "roma", "psa", "c", "e", "k", "acb", "ecst",
 }
 
 
