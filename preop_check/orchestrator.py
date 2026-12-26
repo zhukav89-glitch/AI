@@ -203,6 +203,13 @@ class Orchestrator:
                 # findings, но карточка должна иметь независимую проверку.
                 if all_types & {"inf", "sif"}:
                     pages.update(d.source_pages)
+                # Tesseract может уверенно прочитать шапку лабораторного
+                # бланка, но полностью провалить строки результатов. Если
+                # классифицированный лабораторный бланк не дал ни одного
+                # показателя, его ещё нельзя считать пустым: отправляем
+                # страницу на независимую перепроверку RapidOCR.
+                if d.doc_type in LAB_TYPES and not d.findings:
+                    pages.update(d.source_pages)
                 if d.doc_type is None and not d.findings:
                     pages.update(d.source_pages)
             if pages:

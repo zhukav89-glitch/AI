@@ -142,6 +142,27 @@ class OcrCascadeTests(unittest.TestCase):
             self.assertIs(retry.call_args.kwargs["allow_paddle"], False)
         self.assertIn("135", result["report_markdown"])
 
+    def test_orchestrator_retries_classified_lab_page_without_findings(self):
+        settings = Settings(storage_dir="unused")
+        raw = ("Исследование системы гемостаза\n"
+               "Наименование | Результат | Ед.изм. | Норма\n"
+               "[| м№ю_ [6.82 |- [0.85:1,25 Пониж |\n")
+        ed = ExtractedDoc("scan.pdf", [PageText(1, raw, "ocr", 88.0)])
+        saved = [{"name": "scan.pdf", "data": b"fake", "size": 4, "sha256": "test"}]
+        orch = Orchestrator(settings)
+        # Убеждаемся, что это именно классифицированный лабораторный бланк,
+        # который Tesseract оставил без числовых findings.
+        docs = orch.parser.parse_many("scan.pdf", ed)
+        self.assertTrue(docs)
+        self.assertTrue(any(d.doc_type == "coag" and not d.findings for d in docs))
+        with mock.patch.object(orch, "_save_files", return_value=saved), \
+                mock.patch.object(orch.extractor, "extract", return_value=ed), \
+                mock.patch.object(orch.extractor, "recheck_pages", return_value=False) as retry:
+            orch.process(saved, surgery_date_str="2026-12-22")
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.args[2], [1])
+        self.assertIs(retry.call_args.kwargs["allow_paddle"], False)
+
     def test_cached_document_is_not_enriched_with_new_paddle_pages(self):
         settings = Settings(storage_dir="unused")
         ed = ExtractedDoc("scan.pdf", [PageText(1, GOOD, "ocr", 90.0)])
