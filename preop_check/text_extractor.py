@@ -9,6 +9,7 @@ RapidOCR и OCRmyPDF как дополнительные/резервные чт
 """
 import logging
 import hashlib
+import io as _io
 import json
 import os
 import queue
@@ -18,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -35,9 +37,19 @@ except ImportError:
 try:
     import pytesseract
     from PIL import Image
-    import io as _io
 except ImportError:
     pytesseract = None
+
+try:
+    from docx import Document as _WordDocument
+    from docx.oxml.ns import qn as _word_qn
+    from docx.table import Table as _WordTable
+    from docx.text.paragraph import Paragraph as _WordParagraph
+except ImportError:
+    _WordDocument = None
+    _word_qn = None
+    _WordTable = None
+    _WordParagraph = None
 
 try:
     from pdf2image import convert_from_bytes  # noqa: F401  (резерв)
@@ -292,6 +304,13 @@ class TextExtractor:
                 return cached
             if data[:4] == b"%PDF" and pymupdf:
                 result = self._from_pdf(name, data)
+            elif data[:4] == b"PK\x03\x04" and low.endswith(".docx"):
+                result = self._from_docx(name, data)
+            elif data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" or low.endswith(".doc"):
+                result = ExtractedDoc(
+                    name=name,
+                    error="Старый бинарный формат Word .doc не поддерживается; "
+                          "сохраните документ как .docx или PDF")
             elif data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
                 result = self._from_image(name, data)
             else:
@@ -307,6 +326,71 @@ class TextExtractor:
             self._current_name = previous_name
             self._osd_rotation, self._osd_valid = previous_rotation, previous_valid
             self._min_accept_confidence = previous_gate
+
+    def _from_docx(self, name: str, data: bytes) -> ExtractedDoc:
+        """Текст современного Word (.docx): абзацы и таблицы в порядке тела.
+
+        Word не даёт физических страниц без рендерера, поэтому документ
+        считается одной текстовой страницей. Если текста почти нет, а внутри
+        есть изображения, они распознаются как OCR-страницы (сканы, вставленные
+        в Word). Старый бинарный .doc не открывается python-docx.
+        """
+        if _WordDocument is None:
+            return ExtractedDoc(name=name, error="python-docx не установлен")
+        try:
+            word = _WordDocument(_io.BytesIO(data))
+        except Exception as exc:
+            return ExtractedDoc(name=name, error=f"Не удалось прочитать DOCX: {exc}")
+        lines = []
+        for child in word.element.body.iterchildren():
+            if child.tag == _word_qn("w:p"):
+                paragraph = _WordParagraph(child, word)
+                if paragraph.text.strip():
+                    lines.append(paragraph.text)
+            elif child.tag == _word_qn("w:tbl"):
+                table = _WordTable(child, word)
+                for row in table.rows:
+                    cells = []
+                    seen_cells = set()
+                    for cell in row.cells:
+                        # Объединённые ячейки python-docx может вернуть
+                        # несколько раз; не дублируем их текст.
+                        marker = id(cell._tc)
+                        if marker in seen_cells:
+                            continue
+                        seen_cells.add(marker)
+                        value = re.sub(r"\s+", " ", cell.text).strip()
+                        if value:
+                            cells.append(value)
+                    if cells:
+                        lines.append(" | ".join(cells))
+        text = "\n".join(lines).strip()
+        doc = ExtractedDoc(name=name)
+        if text:
+            doc.pages.append(PageText(page=1, text=text, source="text_layer"))
+        # DOCX без нормального текста может быть контейнером сканов.
+        visible = re.sub(r"[\s\u200b-\u200f\u2060\ufeff\u00ad\x00]", "", text)
+        if len(visible) < 20:
+            media = []
+            try:
+                with zipfile.ZipFile(_io.BytesIO(data)) as archive:
+                    media = sorted(
+                        n for n in archive.namelist()
+                        if n.startswith("word/media/")
+                        and os.path.splitext(n)[1].lower() in (
+                            ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+                    )
+                    payloads = [(n, archive.read(n)) for n in media]
+            except Exception as exc:
+                log.warning("%s: не удалось прочитать media DOCX: %s", name, exc)
+                payloads = []
+            for media_name, payload in payloads:
+                page = self._image_to_page(len(doc.pages) + 1, payload)
+                if page is not None:
+                    doc.pages.append(page)
+        if not doc.pages:
+            doc.error = "DOCX не содержит извлекаемого текста или изображений"
+        return doc
 
     # ---------- PDF: сначала текстовый слой, OCR только при необходимости ----------
     def _from_pdf(self, name: str, data: bytes) -> ExtractedDoc:

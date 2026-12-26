@@ -238,9 +238,9 @@ pre{white-space:pre-wrap;font-family:inherit}
 </div>
 
 <div class="panel">
-<label>Документы пациента (PDF, JPG, PNG — до 20 МБ)</label>
+<label>Документы пациента (PDF, DOCX, JPG, PNG — до 20 МБ)</label>
 <div class="drop" id="drop">Перетащите файлы или нажмите для выбора</div>
-<input id="fileInput" type="file" multiple accept=".pdf,.jpg,.jpeg,.png" class="hidden">
+<input id="fileInput" type="file" multiple accept=".pdf,.docx,.jpg,.jpeg,.png" class="hidden">
 <ul class="files" id="fileList"></ul>
 <button class="primary" id="run">Проверить обследование</button>
 <div class="status" id="status"></div>
