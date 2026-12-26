@@ -169,6 +169,7 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
 def judge_case(docs: list, extracted: dict) -> List[Verdict]:
     """Вызывать ПОСЛЕ validate_finding. Обновляет Finding.recognition."""
     result, by_page = [], {}
+    auxiliary_pages = set()
     for d in docs:
         for f in d.findings:
             if f.source_kind == "ocr":
@@ -189,6 +190,7 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
             if (page.page in d.source_pages and key not in by_page
                     and page.source in ("ocr", "none")):
                 by_page[key] = []
+                auxiliary_pages.add(key)
     for (name, num), findings in by_page.items():
         page = next((p for p in extracted[name].pages if p.page == num), None)
         if page is None:
@@ -218,6 +220,15 @@ def judge_case(docs: list, extracted: dict) -> List[Verdict]:
         known = {f.analyte for d in docs if d.name == name for f in d.findings}
         for a, v in verdicts.items():
             if a not in known:
+                if (name, num) in auxiliary_pages:
+                    # На странице без findings Tesseract сохраняем только
+                    # реально прочитанные вторичным независимым движком
+                    # значения; пустые «не прочитано» — шум, не кандидаты.
+                    actual = any(v.values.get(engine) not in
+                                 (None, "", "—", "не прочитано")
+                                 for engine in ("rapidocr", "paddleocr"))
+                    if not actual:
+                        continue
                 v.in_report, v.status = False, CHECK if v.status == OK else v.status
                 v.reasons.insert(0, "основной разбор показатель не нашел")
                 result.append(v)
