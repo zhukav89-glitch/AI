@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Удаление устаревших записей истории/аудита по УТВЕРЖДЁННЫМ срокам.
+
+Без явных --requests-days/--audit-days ничего не удаляет. По умолчанию
+работает как dry-run; удаление требует --apply. Это инструмент, а не
+юридически утверждённая политика хранения.
+"""
+import argparse
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+
+DEFAULT_DB = "/var/lib/preop-check/history/history.sqlite3"
+
+
+def _positive(name, value):
+    if value is None:
+        return None
+    if value < 1 or value > 36600:
+        raise SystemExit(f"{name} должен быть положительным числом дней")
+    return int(value)
+
+
+def retention(db, requests_days=None, audit_days=None, apply=False,
+              now=None):
+    requests_days = _positive("--requests-days", requests_days)
+    audit_days = _positive("--audit-days", audit_days)
+    if requests_days is None and audit_days is None:
+        raise SystemExit("укажите --requests-days и/или --audit-days; "
+                         "сроки должны быть утверждены оператором")
+    db = os.path.abspath(db)
+    if not os.path.isfile(db):
+        raise SystemExit("history database not found: " + db)
+    now = now or datetime.now(timezone.utc)
+    connection = sqlite3.connect(db, timeout=15)
+    try:
+        tables = {r[0] for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for needed in ("requests", "audit_log"):
+            if needed not in tables:
+                raise SystemExit("table not found: " + needed)
+        counts = {}
+        cutoffs = {}
+        for table, days in (("requests", requests_days), ("audit_log", audit_days)):
+            if days is None:
+                continue
+            cutoff = (now - timedelta(days=days)).isoformat(timespec="seconds")
+            cutoffs[table] = cutoff
+            counts[table] = connection.execute(
+                "SELECT COUNT(*) FROM " + table + " WHERE created_at < ?",
+                (cutoff,)).fetchone()[0]
+        print("retention " + ("APPLY" if apply else "DRY-RUN") +
+              " db=" + db + " counts=" + repr(counts) + " cutoffs=" + repr(cutoffs))
+        if apply:
+            with connection:
+                for table in counts:
+                    connection.execute(
+                        "DELETE FROM " + table + " WHERE created_at < ?",
+                        (cutoffs[table],))
+            # Не обещаем физическую затирку на SSD; VACUUM возвращает свободные
+            # страницы файла, но не гарантирует перезапись носителя.
+            connection.execute("VACUUM")
+            print("deleted " + repr(counts))
+        return counts
+    finally:
+        connection.close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", default=os.getenv("PREOP_HISTORY_DB", DEFAULT_DB))
+    parser.add_argument("--requests-days", type=int,
+                        default=os.getenv("PREOP_RETENTION_REQUESTS_DAYS") or None)
+    parser.add_argument("--audit-days", type=int,
+                        default=os.getenv("PREOP_RETENTION_AUDIT_DAYS") or None)
+    parser.add_argument("--apply", action="store_true",
+                        help="реально удалить; без флага только показать counts")
+    args = parser.parse_args(argv)
+    try:
+        requests_days = int(args.requests_days) if args.requests_days is not None else None
+        audit_days = int(args.audit_days) if args.audit_days is not None else None
+    except (TypeError, ValueError):
+        raise SystemExit("сроки должны быть целыми числами дней")
+    retention(args.db, requests_days, audit_days, args.apply)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
