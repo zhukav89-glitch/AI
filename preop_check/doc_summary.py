@@ -147,16 +147,17 @@ def group_summary(text: str) -> str:
         if tail and len(tail) <= 70 and not re.search(r"^(?:фактор|принадлежность)$", tail, re.I):
             parts.append("Резус-фактор: " + tail)
         break
-    phenotype_rx = re.compile(
-        r"(?:Фенотип\w*\s+эритроцитов|Фенотип\w*)\s*[:\-–—]?\s*"
-        r"([^\n]+(?:\n\s*\([^\n]+\))?)",
-        re.I,
-    )
     # В бланке сначала идёт название услуги «Определение фенотипа
     # эритроцитов по антигенам C,c,E,e,K», а уже ниже — сам результат.
     # Нельзя выдавать перечень антигенов из названия за фенотип пациента.
-    for phenotype in phenotype_rx.finditer(text):
-        raw_value = phenotype.group(1).rstrip()
+    phenotype_value = ""
+    for line in group_lines:
+        if re.search(r"определени\w*\s+фенотип\w*\s+эритроцитов", line, re.I):
+            continue
+        match = re.match(r"^\s*Фенотип(?!\w)\s*(?:эритроцитов\s*)?[:\-–—]?\s*(.+)$", line, re.I)
+        if not match:
+            continue
+        raw_value = match.group(1).rstrip()
         value = _clean(raw_value)
         value = re.sub(r"^Фенотип\w*\s*[:\-–—]?\s*", "", value, flags=re.I).strip()
         # У фенотипа конечный минус — клинический результат K(-, а не мусор.
@@ -165,8 +166,28 @@ def group_summary(text: str) -> str:
             value += "-"
         if not value or re.match(r"по\s+антигенам\b", value, re.I):
             continue
-        parts.append("Фенотип: " + value)
+        phenotype_value = value
         break
+    if not phenotype_value:
+        # Некоторые бланки печатают заголовок «Фенотипирование эритроцитов»,
+        # а значение — следующей строкой (иногда после строк «Антиген …»).
+        for index, line in enumerate(group_lines):
+            if not re.fullmatch(r"\s*Фенотипирование\s+эритроцитов\s*[:\-–—]?\s*", line, re.I):
+                continue
+            tail = group_lines[index + 1:index + 6]
+            for position, following in enumerate(tail):
+                value = re.sub(r"\s+", " ", following).strip(" ,.;")
+                if not value or value.startswith("Антиген "):
+                    continue
+                # Сохраняем значимый конечный минус и пояснение в скобках.
+                if position + 1 < len(tail) and tail[position + 1].lstrip().startswith("("):
+                    value += " " + tail[position + 1].strip()
+                phenotype_value = value
+                break
+            if phenotype_value:
+                break
+    if phenotype_value:
+        parts.append("Фенотип: " + phenotype_value)
     antibodies = re.search(
         r"Аллоиммунн\w*\s+(?:антиэритроцитарн\w*\s+)?антител\w*\s*[:\-–—]?\s*"
         r"([^\n]{1,70})",

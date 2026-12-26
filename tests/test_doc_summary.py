@@ -91,6 +91,13 @@ class DocSummaryTests(unittest.TestCase):
         self.assertIn("Фенотип: ССее K(-", value)
         self.assertNotIn("по антигенам", value)
 
+    def test_group_phenotype_skips_per_antigen_lines(self):
+        text = ("Определение фенотипа эритроцитов по антигенам С, с, Е, e, К\n"
+                "ФЕНОТИПИРОВАНИЕ ЭРИТРОЦИТОВ\nАнтиген С ОБНАРУЖЕНО\n"
+                "Антиген е ОБНАРУЖЕНО\nФенотип ССее K(-\n")
+        value = group_summary(text)
+        self.assertEqual(value, "Фенотип: ССее K(-")
+
     def test_infections(self):
         value = infection_summary(INF)
         self.assertIn("ВИЧ: отрицательно", value)
