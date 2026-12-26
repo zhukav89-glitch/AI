@@ -131,6 +131,7 @@ install -m 0644 -o root -g root deploy/preop-check.service "/etc/systemd/system/
 install -d -m 0755 -o root -g root /usr/local/libexec
 install -m 0755 -o root -g root deploy/preop-prune-uploads /usr/local/libexec/preop-prune-uploads
 install -m 0755 -o root -g root deploy/preop-retention /usr/local/libexec/preop-retention
+install -m 0755 -o root -g root deploy/preop-backup /usr/local/libexec/preop-backup
 install -m 0644 -o root -g root deploy/preop-prune-uploads.service "/etc/systemd/system/preop-prune-uploads.service"
 install -m 0644 -o root -g root deploy/preop-prune-uploads.timer "/etc/systemd/system/$PRUNE_TIMER"
 

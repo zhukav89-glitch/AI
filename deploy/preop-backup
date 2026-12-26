@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Зашифрованная резервная копия SQLite истории и users.json.
+
+Ключ должен быть предоставлен оператором отдельно (env/preop-backup.key);
+скрипт его не создаёт и не хранит рядом с копией. Формат:
+  PREOPBACKUP1\\n<HMAC-SHA256 ciphertext>\\n<ciphertext>
+ciphertext = OpenSSL enc AES-256-CBC, PBKDF2-HMAC-SHA256, 600000 итераций.
+Шифрование и MAC-ключ выводятся из одного master-key через HMAC с разными
+метками. Скрипт не заменяет внешний backup/DR: расписание и вывоз копии
+должны быть настроены отдельно после утверждения политики.
+"""
+import argparse
+import hashlib
+import hmac
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+from datetime import datetime, timezone
+
+MAGIC = b"PREOPBACKUP1\n"
+DEFAULT_HISTORY = "/var/lib/preop-check/history/history.sqlite3"
+DEFAULT_USERS = "/var/lib/preop-check/auth/users.json"
+DEFAULT_OUT = "/var/backups/preop-check"
+DEFAULT_KEY = "/etc/preop-check/backup.key"
+
+
+def _material(key_file):
+    path = os.path.abspath(key_file)
+    if not os.path.isfile(path):
+        raise SystemExit("backup key not found: " + path)
+    if os.name != "nt":
+        if os.stat(path).st_mode & 0o077:
+            raise SystemExit("backup key must not be group/world accessible")
+    with open(path, "rb") as fh:
+        raw = fh.read().strip()
+    if len(raw) < 32:
+        raise SystemExit("backup key must contain at least 32 bytes")
+    enc_pass = hmac.new(raw, b"preop-backup-enc-v1", hashlib.sha256).hexdigest().encode()
+    mac_key = hmac.new(raw, b"preop-backup-mac-v1", hashlib.sha256).digest()
+    return enc_pass, mac_key
+
+
+def _sqlite_snapshot(source, destination):
+    src = sqlite3.connect("file:" + os.path.abspath(source) + "?mode=ro", uri=True)
+    dst = sqlite3.connect(destination)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def build_archive(history_db, users_file, key_file):
+    """Собрать tar.gz с online-снимком SQLite/пользователями и зашифровать."""
+    with tempfile.TemporaryDirectory(prefix="preop-backup-") as tmp:
+        members = {}
+        history_copy = os.path.join(tmp, "history.sqlite3")
+        _sqlite_snapshot(history_db, history_copy)
+        members["history.sqlite3"] = history_copy
+        if users_file and os.path.isfile(users_file):
+            members["users.json"] = users_file
+        manifest = {
+            "format": "preop-backup-v1",
+            "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            "files": {},
+        }
+        for arcname, path in members.items():
+            with open(path, "rb") as fh:
+                data = fh.read()
+            manifest["files"][arcname] = {
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        blob = io.BytesIO()
+        with tarfile.open(fileobj=blob, mode="w:gz") as tar:
+            raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(raw)
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(raw))
+            for arcname, path in members.items():
+                tar.add(path, arcname=arcname, recursive=False)
+        enc_pass, mac_key = _material(key_file)
+        password_file = os.path.join(tmp, ".pass")
+        with open(password_file, "wb") as fh:
+            fh.write(enc_pass)
+        os.chmod(password_file, 0o600)
+        proc = subprocess.run(
+            ["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2",
+             "-iter", "600000", "-md", "sha256", "-pass", "file:" + password_file],
+            input=blob.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError("openssl encryption failed: " +
+                               proc.stderr.decode("utf-8", "replace")[:300])
+        cipher = proc.stdout
+        tag = hmac.new(mac_key, cipher, hashlib.sha256).hexdigest().encode("ascii")
+        return MAGIC + tag + b"\n" + cipher, manifest
+
+
+def decrypt_archive(blob, key_file):
+    """Расшифровать и проверить MAC; вернуть (tar_bytes, manifest)."""
+    if not blob.startswith(MAGIC):
+        raise ValueError("not a preop backup")
+    rest = blob[len(MAGIC):]
+    tag, sep, cipher = rest.partition(b"\n")
+    if not sep:
+        raise ValueError("backup header truncated")
+    enc_pass, mac_key = _material(key_file)
+    expected = hmac.new(mac_key, cipher, hashlib.sha256).hexdigest().encode("ascii")
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("backup MAC mismatch")
+    with tempfile.TemporaryDirectory(prefix="preop-backup-") as tmp:
+        password_file = os.path.join(tmp, ".pass")
+        with open(password_file, "wb") as fh:
+            fh.write(enc_pass)
+        os.chmod(password_file, 0o600)
+        proc = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+             "-iter", "600000", "-md", "sha256", "-pass", "file:" + password_file],
+            input=cipher, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False,
+        )
+    if proc.returncode != 0:
+        raise ValueError("backup decryption failed")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:gz") as tar:
+        manifest = json.load(tar.extractfile("manifest.json"))
+        for name, meta in manifest["files"].items():
+            data = tar.extractfile(name).read()
+            if len(data) != meta["bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
+                raise ValueError("backup member hash mismatch: " + name)
+    return proc.stdout, manifest
+
+
+def rotate(output_dir, keep):
+    if keep < 1:
+        return 0
+    names = sorted(n for n in os.listdir(output_dir)
+                   if n.startswith("preop-backup-") and n.endswith(".tar.gz.enc"))
+    removed = 0
+    for name in names[:-keep]:
+        os.unlink(os.path.join(output_dir, name))
+        removed += 1
+    return removed
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--history-db", default=os.getenv("PREOP_HISTORY_DB", DEFAULT_HISTORY))
+    p.add_argument("--users-file", default=os.getenv("PREOP_USERS_FILE", DEFAULT_USERS))
+    p.add_argument("--key-file", default=os.getenv("PREOP_BACKUP_KEY_FILE", DEFAULT_KEY))
+    p.add_argument("--output-dir", default=os.getenv("PREOP_BACKUP_DIR", DEFAULT_OUT))
+    p.add_argument("--keep", type=int, default=int(os.getenv("PREOP_BACKUP_KEEP", "14")))
+    p.add_argument("--verify", metavar="ARCHIVE",
+                   help="только проверить MAC/хэши существующей копии")
+    args = p.parse_args(argv)
+    if args.verify:
+        with open(args.verify, "rb") as fh:
+            _, manifest = decrypt_archive(fh.read(), args.key_file)
+        print("backup VERIFIED " + json.dumps(manifest, ensure_ascii=False))
+        return 0
+    if not os.path.isfile(args.history_db):
+        raise SystemExit("history database not found: " + args.history_db)
+    os.makedirs(args.output_dir, mode=0o700, exist_ok=True)
+    blob, manifest = build_archive(args.history_db, args.users_file, args.key_file)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    name = "preop-backup-" + stamp + ".tar.gz.enc"
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=args.output_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(args.output_dir, name))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    removed = rotate(args.output_dir, args.keep)
+    print("backup CREATED " + os.path.join(args.output_dir, name) +
+          " bytes=" + str(len(blob)) + " rotated=" + str(removed) +
+          " manifest=" + json.dumps(manifest, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
