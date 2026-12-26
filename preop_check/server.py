@@ -655,6 +655,28 @@ class Handler(BaseHTTPRequestHandler):
     def _has_bearer(self) -> bool:
         return self.headers.get("Authorization", "").strip().lower().startswith("bearer ")
 
+    def _discard_request_body(self, limit: int = 65536) -> None:
+        """Дочитать небольшое тело POST перед ранним отказом.
+
+        Иначе BaseHTTPRequestHandler закрывает сокет с непрочитанным телом,
+        клиент получает ConnectionReset вместо JSON 403 (особенно заметно на
+        Windows). Очень большое тело не читаем, а явно закрываем соединение.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > limit:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except Exception:
+            self.close_connection = True
+
     def _client_ip(self) -> str:
         peer = self.client_address[0] if self.client_address else ""
         if peer in ("127.0.0.1", "::1"):
@@ -923,6 +945,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             username = self._current_user()
             if username and not self._has_bearer():
+                self._discard_request_body()
                 self._json(403, {"success": False,
                                  "error": "Для выхода требуется Bearer-токен"})
                 return
@@ -939,12 +962,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         username = self._current_user()
         if not username:
+            self._discard_request_body()
             self._json(401, {"success": False, "error": "Требуется авторизация"})
             return
         if not _can(username, "analysis:run"):
+            self._discard_request_body()
             self._json(403, {"success": False, "error": "Недостаточно прав для запуска анализа"})
             return
         if not self._has_bearer():
+            self._discard_request_body()
             self._json(403, {"success": False,
                              "error": "Для запуска анализа требуется Bearer-токен"})
             return
@@ -986,14 +1012,17 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_admin(self, path: str):
         actor = self._current_user()
         if not actor:
+            self._discard_request_body()
             self._json(401, {"success": False, "error": "Требуется авторизация"})
             return
         if not _can(actor, "admin:users"):
+            self._discard_request_body()
             self._json(403, {"success": False, "error": "Требуются права администратора"})
             return
         # Административные POST не принимают одну только cookie: это защищает
         # от CSRF-формы со стороннего сайта. Штатный интерфейс всегда шлёт Bearer.
         if not self.headers.get("Authorization", "").strip().lower().startswith("bearer "):
+            self._discard_request_body()
             self._json(403, {"success": False,
                              "error": "Для административных изменений требуется Bearer-токен"})
             return
@@ -1180,9 +1209,11 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_change_password(self):
         username = self._current_user()
         if not username:
+            self._discard_request_body()
             self._json(401, {"success": False, "error": "Требуется авторизация"})
             return
         if not self._has_bearer():
+            self._discard_request_body()
             self._json(403, {"success": False,
                              "error": "Для смены пароля требуется Bearer-токен"})
             return
