@@ -11,7 +11,7 @@ import re
 from datetime import date
 from typing import Dict, List, Optional
 
-from doc_summary import group_summary, summarize_document
+from doc_summary import group_summary, summarize_document, summarize_documents
 from parser import CONSULT_RX, Document
 
 VERIFY, MANUAL = "[СВЕРИТЬ]", "[ВНЕСТИ ВРУЧНУЮ]"
@@ -388,9 +388,17 @@ class CardTextBuilder:
             return self._absent("Группа крови, резус-фактор, фенотип, антитела, Kell", ["grp"], "НЕ ПРЕДСТАВЛЕНЫ") \
                 if self._rule("grp") else None
         d = max(ds, key=lambda d: d.exam_date or date.min)
-        summary = group_summary(d.text)
+        # Последний бланк может содержать только группу/Rh, а фенотип и
+        # антитела — быть в другом бланке того же комплекта (в пределах30дн).
+        # Собираем их так же, как основной отчёт, иначе карта теряет данные.
+        group = [x for x in ds if x.exam_date is None or d.exam_date is None
+                 or (d.exam_date - x.exam_date).days <= 30]
+        ordered = sorted(group, key=lambda x: x.exam_date or date.min, reverse=True)
+        summary = summarize_documents(ordered, ["grp"])
+        if not summary:
+            summary = group_summary(d.text)
         if summary:
-            if d.source == "ocr":
+            if any(x.source == "ocr" for x in group):
                 self._check(f"Группа крови и резус: данные прочитаны со скана, сверить ({d.name})")
                 summary += f" {VERIFY}"
             return f"- Группа крови, резус-фактор, фенотип, антитела, Kell от {_d(d.exam_date)}: {summary}"
@@ -428,6 +436,12 @@ class CardTextBuilder:
             # отчёта: ЭКГ без раздела «Заключение» переносит ритм/ЧСС, а
             # терапевт — только толерантность, без плана и служебных списков.
             summary_text = summarize_document(typ, d.text)
+            if not summary_text and typ == "bca":
+                # Заключение дуплекса может быть на следующей странице-продолжении
+                # без даты/заголовка. Основной отчёт уже склеивает такой комплект.
+                recent = [x for x in ds if x.exam_date is None or d.exam_date is None
+                          or (d.exam_date - x.exam_date).days <= 30]
+                summary_text = summarize_documents(recent, [typ])
             if not summary_text and typ in ("ter", "anes", "gyn"):
                 out.append(f"- {title} от {_d(d.exam_date)}")
                 continue

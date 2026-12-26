@@ -83,6 +83,14 @@ class DocSummaryTests(unittest.TestCase):
         self.assertIn("(отрицательный)", value)
         self.assertIn("Аллоиммунные антитела: не обнаружены", value)
 
+    def test_group_phenotype_uses_result_not_service_antigen_list(self):
+        text = ("A12.05.007.001.01 Определение фенотипа эритроцитов по антигенам "
+                "С, с, Е, e, К\nФЕНОТИПИРОВАНИЕ ЭРИТРОЦИТОВ\nФенотип ССее K(-\n"
+                "Аллоиммунные антиэритроцитарные антитела (в не обнаружено")
+        value = group_summary(text)
+        self.assertIn("Фенотип: ССее K(-", value)
+        self.assertNotIn("по антигенам", value)
+
     def test_infections(self):
         value = infection_summary(INF)
         self.assertIn("ВИЧ: отрицательно", value)
@@ -132,6 +140,15 @@ class DocSummaryTests(unittest.TestCase):
         self.assertNotIn(" /", value)
         for noise in ("MEE", "fro", "Mew", "УЗИ молочных желёз", "дообследование"):
             self.assertNotIn(noise, value)
+
+    def test_generic_conclusion_drops_appended_ultrasound_disclaimer(self):
+        text = ("УЗДС вен нижних конечностей\n"
+                "Заключение: Начальные проявления варикозной болезни н\\к в бассейне БПВ на голени.\n"
+                "Важно: Заключение УЗИ не является диагнозом и требует консультации врача.\n")
+        value = summarize_document("uzdg", text)
+        self.assertIn("варикозной болезни н/к", value)
+        self.assertNotIn("Важно", value)
+        self.assertNotIn("не является диагнозом", value)
 
     def test_therapist_summary_stops_before_service_plan(self):
         text = (THERAPIST

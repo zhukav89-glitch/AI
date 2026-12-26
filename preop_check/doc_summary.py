@@ -31,11 +31,12 @@ def _scrub_conclusion(text: str) -> str:
         r"\b(?:УЗИ\s+молочн\w*|дообслед\w*|рекоменд\w*|консультац\w*|"
         r"Определение\s+фенотипа|Цитологическое\s+исследован\w*|"
         r"Микроскопическое\s+исследован\w*|Инструментальная\s+диагностика|"
-        r"Манипуляции|Немедикаментозное\s+лечение)\b",
+        r"Манипуляции|Немедикаментозное\s+лечение|Важно(?=\s*:))\b",
         text, maxsplit=1, flags=re.I,
     )[0]
     # Короткие чисто латинские токены в русском заключении — обычно мусор
     # («eT '», «iE | “A», «MEE oa», «fro >»). Аббревиатуры/маркеры оставляем.
+    text = text.replace("\\", "/")
     text = re.sub(
         r"[A-Za-z]+",
         lambda m: m.group(0) if (m.group(0).lower() in _LATIN_KEEP
@@ -146,13 +147,26 @@ def group_summary(text: str) -> str:
         if tail and len(tail) <= 70 and not re.search(r"^(?:фактор|принадлежность)$", tail, re.I):
             parts.append("Резус-фактор: " + tail)
         break
-    phenotype = re.search(
+    phenotype_rx = re.compile(
         r"(?:Фенотип\w*\s+эритроцитов|Фенотип\w*)\s*[:\-–—]?\s*"
         r"([^\n]+(?:\n\s*\([^\n]+\))?)",
-        text, re.I,
+        re.I,
     )
-    if phenotype:
-        parts.append("Фенотип: " + _clean(phenotype.group(1)))
+    # В бланке сначала идёт название услуги «Определение фенотипа
+    # эритроцитов по антигенам C,c,E,e,K», а уже ниже — сам результат.
+    # Нельзя выдавать перечень антигенов из названия за фенотип пациента.
+    for phenotype in phenotype_rx.finditer(text):
+        raw_value = phenotype.group(1).rstrip()
+        value = _clean(raw_value)
+        value = re.sub(r"^Фенотип\w*\s*[:\-–—]?\s*", "", value, flags=re.I).strip()
+        # У фенотипа конечный минус — клинический результат K(-, а не мусор.
+        # _clean срезает дефис на конце, поэтому возвращаем его явно.
+        if re.search(r"\(\s*[-−]\s*$", raw_value):
+            value += "-"
+        if not value or re.match(r"по\s+антигенам\b", value, re.I):
+            continue
+        parts.append("Фенотип: " + value)
+        break
     antibodies = re.search(
         r"Аллоиммунн\w*\s+(?:антиэритроцитарн\w*\s+)?антител\w*\s*[:\-–—]?\s*"
         r"([^\n]{1,70})",

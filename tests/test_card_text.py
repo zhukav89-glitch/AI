@@ -144,6 +144,41 @@ class CardTextTests(unittest.TestCase):
         self.assertIn("Аллоиммунные антитела: не обнаружены", row)
         self.assertNotIn("[ВНЕСТИ ВРУЧНУЮ]", row)
 
+    def test_card_merges_phenotype_from_older_blood_group_blank(self):
+        old = ("Группа крови\nГруппа крови B(III)\nРезус-фактор: положительный (+)\n"
+               "Определение фенотипа эритроцитов по антигенам С, с, Е, e, К\n"
+               "ФЕНОТИПИРОВАНИЕ ЭРИТРОЦИТОВ\nФенотип ССее K(-\n"
+               "Аллоиммунные антиэритроцитарные антитела не обнаружено\n"
+               "Дата взятия материала: 16.04.2026\n")
+        new = ("Группа крови(38767)\nB(III)\nРезус фактор RH1(D)(38768)\nположительный (+)\n"
+               "Дата взятия материала: 20.04.2026\n")
+        text, _ = run({"old.pdf": ("ocr", old), "new.pdf": ("text_layer", new)})
+        row = line(text, "- Группа крови, резус-фактор")
+        self.assertIn("Группа крови: B(III)", row)
+        self.assertIn("Резус-фактор: положительный (+)", row)
+        self.assertIn("Фенотип: ССее K(-", row)
+        self.assertNotIn("по антигенам", row)
+        self.assertIn("Аллоиммунные антитела: не обнаружено", row)
+        self.assertIn("[СВЕРИТЬ]", row)
+
+    def test_bca_conclusion_from_continuation_page_goes_to_card(self):
+        first = ("УЗИ (дуплекс) брахиоцефальных артерий\nДата исследования: 17.04.2026\n"
+                 "Описание: Стеноз правой ОСА.\n")
+        continuation = ("Заключение: Атеросклероз БЦА. ACB в синусе правой ОСА "
+                        "(стеноз 21-25 % по ECST). Скоростные показатели в норме.")
+        o = Orchestrator(Settings(storage_dir=tempfile.mkdtemp()))
+        o.extractor.extract = lambda name, data: ExtractedDoc(name, [
+            PageText(1, first, "ocr", 90, alt_text=first),
+            PageText(2, continuation, "ocr", 90, alt_text=continuation),
+        ])
+        result = o.process([{"name": "duplex.pdf", "content": "QQ=="}],
+                           surgery_date_str="26.12.2026")
+        row = line(result["card_text"]["text"], "- УЗИ (дуплекс)")
+        self.assertIn("Атеросклероз БЦА", row)
+        self.assertIn("ACB", row)
+        self.assertIn("ECST", row)
+        self.assertNotIn("[ВНЕСТИ ВРУЧНУЮ]", row)
+
     def test_ecg_rhythm_and_hr_are_copied_without_conclusion(self):
         ecg = ("ЭЛЕКТРОКАРДИОГРАФИЯ\nДата исследования: 24.04.2026\n"
                "Ритм: синусовый.\nЧастота сокращений: 84 уд/мин.\n")
