@@ -72,6 +72,19 @@ class EasyOCReaderTests(unittest.TestCase):
         with mock.patch.object(TextExtractor, "_easyocr_python", return_value=None):
             self.assertEqual(ex.enrich_easyocr_pages(doc, b"%PDF-1.7", [1]), 0)
 
+    def test_blood_panel_does_not_trigger_fourth_reader_for_false_urine_match(self):
+        # На биохимическом листе нет ОАМ. Даже если словарь мочи формально
+        # распознал бы «глюкозу», остаточный кандидат не должен становиться
+        # поводом для лишней загрузки 1,3-ГБ модели EasyOCR.
+        p = PageText(1, "Глюкоза в моче 5.27", "ocr", 80.0,
+                     engine_texts={"rapidocr": ["Глюкоза в моче 5.27"],
+                                   "paddleocr": ["Глюкоза в моче 5.27"]})
+        doc = ExtractedDoc("bio.pdf", [p])
+        part = types.SimpleNamespace(
+            all_types=["bio"], source_pages=[1],
+            findings=[types.SimpleNamespace(source_kind="ocr", source_page=1, analyte="глюкоза")])
+        self.assertEqual(easyocr_candidate_pages({"bio.pdf": [part]}, {"bio.pdf": doc}), {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -314,6 +314,7 @@ def remaining_candidate_pages(docs_by_file: dict, extracted: dict,
         if doc is None:
             continue
         page_numbers = set()
+        findings_by_page = {}
         for part in parts:
             for finding in getattr(part, "findings", []):
                 if getattr(finding, "source_kind", None) != "ocr":
@@ -324,6 +325,7 @@ def remaining_candidate_pages(docs_by_file: dict, extracted: dict,
                     continue
                 if page_num > 0:
                     page_numbers.add(page_num)
+                    findings_by_page.setdefault(page_num, []).append(finding)
         selected = []
         for page_num in sorted(page_numbers):
             page = next((p for p in doc.pages if p.page == page_num), None)
@@ -337,8 +339,20 @@ def remaining_candidate_pages(docs_by_file: dict, extracted: dict,
             }
             readings.update(getattr(page, "engine_texts", None) or {})
             verdicts = {}
+            findings = findings_by_page.get(page_num) or []
+            types = set()
+            for part in parts:
+                if page_num in getattr(part, "source_pages", []):
+                    types.update(getattr(part, "all_types", []) or [])
+            numeric_page = not types or bool(types & (LAB_TYPES | {"oam"}))
             for urine, dictionary in ((False, ANALYTES), (True, URINE_ANALYTES)):
-                verdicts.update(judge_page(readings, dictionary, file_name, page_num))
+                # Как и в judge_case: не ищем «мочу» в крови и «кровь» в ОАМ.
+                # Раньше ложные мочевые кандидаты на биохимическом листе
+                # заставляли считать страницу нерешённой и слать её в EasyOCR.
+                if numeric_page and (not findings or any(
+                        str(getattr(f, "analyte", "")).startswith("моча:") == urine
+                        for f in findings)):
+                    verdicts.update(judge_page(readings, dictionary, file_name, page_num))
             score = sum(1 for v in verdicts.values() if _paddle_could_help(v))
             if score:
                 selected.append(page_num)
