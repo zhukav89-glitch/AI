@@ -27,7 +27,8 @@ except ImportError:  # Windows — блокировка каталога нуж�
 from analyzer import analyze_case
 from card_text import build_card_text
 from deid import Deidentifier
-from ocr_judge import judge_case, paddle_candidate_pages, report_section, summary
+from ocr_judge import (judge_case, paddle_candidate_pages, easyocr_candidate_pages,
+                       report_section, summary)
 from parser import DocumentParser, LAB_TYPES, build_patient_card, calc_age
 from report import ReportBuilder
 from rules import applicable_rules, COMORBIDITIES
@@ -311,6 +312,62 @@ class Orchestrator:
                 # После PaddleOCR нужен повторный разбор: он может дать второй
                 # независимый голос для показателя, пропущенного Tesseract
                 # (например, ПТИ: RapidOCR + PaddleOCR согласны по 115.1).
+                docs, docs_by_file = parse_all()
+
+        # 3в. EasyOCR — последнее независимое чтение для остаточных споров.
+        # Дорогая по памяти CPU-модель (около 1,3 ГБ RSS) получает максимум
+        # две страницы и запускается только после остановки Rapid/Paddle.
+        # Если после PaddleOCR всё уже подтверждено, модель не загружается.
+        try:
+            easy_limit = max(0, int(os.getenv("PREOP_EASYOCR_MAX_PAGES", "2")))
+        except ValueError:
+            easy_limit = 2
+        easy_candidates = {}
+        if (easy_limit and self.extractor._easyocr_reader_enabled()
+                and self.extractor._easyocr_python()):
+            easy_candidates = easyocr_candidate_pages(
+                docs_by_file, extracted, max_pages=easy_limit)
+            # Как и для PaddleOCR, не повторяем проходы для готового кэша:
+            # новые страницы EasyOCR добавляются только при свежей обработке.
+            easy_candidates = {
+                file_name: pages for file_name, pages in easy_candidates.items()
+                if not getattr(extracted.get(file_name), "cache_hit", False)
+            }
+        if easy_candidates:
+            easy_total = sum(len(pages) for pages in easy_candidates.values())
+            easy_changed = False
+            self._log("ЧЕТВЁРТОЕ ЧТЕНИЕ OCR",
+                      f"EasyOCR выборочно проверяет спорных страниц: {easy_total} "
+                      f"(лимит {easy_limit}); модель только CPU, "
+                      f"максимум 2 страницы и только после остановки RapidOCR/PaddleOCR")
+            for step, (file_name, pages) in enumerate(easy_candidates.items(), start=1):
+                ed = extracted.get(file_name)
+                data = raw_by_name.get(file_name)
+                if ed is None or data is None:
+                    continue
+                idx = file_index.get(file_name)
+                if idx is not None:
+                    self._emit("document", index=idx, status="processing",
+                               stage="Четвёртое чтение OCR", current_page=None,
+                               activity_done=0, activity_total=len(pages),
+                               message=f"{file_name}: EasyOCR, спорные страницы {', '.join(map(str, pages))}")
+                self._log("ЧЕТВЁРТОЕ ЧТЕНИЕ OCR",
+                          f"[{step}/{len(easy_candidates)}] {file_name}: "
+                          f"EasyOCR проверяет только страницы {', '.join(map(str, pages))}")
+                self._emit_progress(82, "ЧЕТВЁРТОЕ ЧТЕНИЕ OCR",
+                                    f"{file_name}: EasyOCR, страниц {len(pages)}")
+                try:
+                    enriched = self.extractor.enrich_easyocr_pages(ed, data, pages)
+                except Exception:
+                    log.exception("EasyOCR: ошибка выборочного чтения")
+                    enriched = 0
+                if enriched:
+                    easy_changed = True
+                    try:
+                        self.extractor.save_cache(ed, data)
+                    except Exception:
+                        log.exception("Не удалось обновить OCR-кэш после EasyOCR")
+            if easy_changed:
                 docs, docs_by_file = parse_all()
         extraction_seconds = time.perf_counter() - extraction_started
 

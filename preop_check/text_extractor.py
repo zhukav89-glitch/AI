@@ -105,6 +105,7 @@ class TextExtractor:
     OCR_TIMEOUT = 180           # секунд на одно чтение страницы
     RAPIDOCR_TIMEOUT = 300      # секунд на одну страницу RapidOCR
     PADDLEOCR_TIMEOUT = 600     # секунд на страницу, включая первую загрузку модели
+    EASYOCR_TIMEOUT = 300       # секунд на страницу EasyOCR в отдельном CPU-процессе
     OCRMYPDF_TIMEOUT = 900      # общий предохранитель для резервного прохода OCRmyPDF
     CACHE_FORMAT = 1
     LOW_RENDER_SCALE = 2.5       # первый проход ~180 dpi; слабая страница -> 216 dpi
@@ -114,7 +115,7 @@ class TextExtractor:
     HIGH_CONF_CYR = 25
     # Меняется только при изменении состава/настроек OCR-движков, а не при
     # каждом релизе приложения: иначе любой бамп версии стирает весь OCR-кэш.
-    OCR_CACHE_VERSION = "1.34-quality-v4"
+    OCR_CACHE_VERSION = "1.35-easyocr-v5"
 
     def __init__(self, settings=None):
         self.settings = settings
@@ -141,6 +142,10 @@ class TextExtractor:
         self._paddleocr_worker = None
         self._paddleocr_temp_home: Optional[str] = None
         self._paddleocr_worker_disabled = False
+        self._easyocr_unavailable = False
+        self._easyocr_worker = None
+        self._easyocr_temp_home: Optional[str] = None
+        self._easyocr_worker_disabled = False
         self._vlm_unavailable = False
         self.reset_stats()
         if pytesseract and settings and settings.tesseract_cmd:
@@ -153,14 +158,18 @@ class TextExtractor:
         self._paddleocr_unavailable = False
         self._paddleocr_inprocess_ok = None
         self._paddleocr_worker_disabled = False
+        self._easyocr_unavailable = False
+        self._easyocr_worker_disabled = False
         self._vlm_unavailable = False
         self.stats = {
             "rapidocr_seconds": 0.0,
             "paddleocr_seconds": 0.0,
+            "easyocr_seconds": 0.0,
             "vlm_seconds": 0.0,
             "ocrmypdf_seconds": 0.0,
             "rapidocr_pages": 0,
             "paddleocr_pages": 0,
+            "easyocr_pages": 0,
             "vlm_pages": 0,
             "ocrmypdf_pages": 0,
             "rapidocr_worker_starts": 0,
@@ -177,6 +186,8 @@ class TextExtractor:
             "paddleocr_worker_starts": 0,
             "paddleocr_worker_pages": 0,
             "paddleocr_inprocess_pages": 0,
+            "easyocr_worker_starts": 0,
+            "easyocr_worker_pages": 0,
             "cache_hits": 0,
         }
 
@@ -521,6 +532,10 @@ class TextExtractor:
         return TextExtractor._env_enabled("PREOP_PADDLEOCR_READER")
 
     @staticmethod
+    def _easyocr_reader_enabled() -> bool:
+        return TextExtractor._env_enabled("PREOP_EASYOCR_READER")
+
+    @staticmethod
     def _vlm_reader_enabled() -> bool:
         return TextExtractor._env_enabled("PREOP_VLM_READER") and vlm_reader.is_configured()
 
@@ -671,12 +686,16 @@ class TextExtractor:
         """Освободить OCR-процессы после завершения обработки задания."""
         self._stop_rapidocr_worker()
         self._stop_paddleocr_worker()
+        self._stop_easyocr_worker()
         if self._rapidocr_temp_home:
             shutil.rmtree(self._rapidocr_temp_home, ignore_errors=True)
             self._rapidocr_temp_home = None
         if self._paddleocr_temp_home:
             shutil.rmtree(self._paddleocr_temp_home, ignore_errors=True)
             self._paddleocr_temp_home = None
+        if self._easyocr_temp_home:
+            shutil.rmtree(self._easyocr_temp_home, ignore_errors=True)
+            self._easyocr_temp_home = None
 
     def __del__(self):
         try:
@@ -1016,6 +1035,204 @@ class TextExtractor:
                    message=f"{self._current_name}: PaddleOCR прочитал страниц {len(results)} из {total}")
         return results
 
+    # ---------- Четвёртое чтение: EasyOCR в отдельном CPU-окружении ----------
+    @staticmethod
+    def _easyocr_python() -> Optional[str]:
+        configured = os.getenv("PREOP_EASYOCR_PYTHON", "").strip()
+        candidates = ([configured] if configured else []) + ["/opt/easyocr-venv/bin/python"]
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    def _easyocr_environment(self) -> dict:
+        """Изолированный HOME/Torch-кэш; модели читаются из /opt/easyocr-models."""
+        env = os.environ.copy()
+        if self._cache_dir:
+            home = os.path.join(self._cache_dir, "easyocr-home")
+        else:
+            if not self._easyocr_temp_home:
+                self._easyocr_temp_home = tempfile.mkdtemp(prefix="preop-easyocr-home-")
+            home = self._easyocr_temp_home
+        torch_home = os.path.join(home, "torch")
+        try:
+            os.makedirs(torch_home, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(home, 0o700)
+                os.chmod(torch_home, 0o700)
+        except OSError as exc:
+            log.warning("EasyOCR: не удалось подготовить кэш %s: %s", torch_home, exc)
+        env["HOME"] = home
+        env["TORCH_HOME"] = torch_home
+        env["XDG_CACHE_HOME"] = torch_home
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("MKL_NUM_THREADS", "1")
+        return env
+
+    @staticmethod
+    def _easyocr_worker_command(python: str) -> List[str]:
+        return [python, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "easyocr_reader.py"), "--worker"]
+
+    def _start_easyocr_worker(self, python: str, env: dict):
+        if self._easyocr_worker_disabled:
+            return None
+        try:
+            proc = subprocess.Popen(
+                self._easyocr_worker_command(python),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+            )
+        except Exception as exc:
+            log.warning("EasyOCR worker не запущен: %s: %s", type(exc).__name__, exc)
+            self._easyocr_worker_disabled = True
+            return None
+        self._easyocr_worker = proc
+        self.stats["easyocr_worker_starts"] += 1
+        log.info("EasyOCR: запущен отдельный CPU-процесс (локальные модели)")
+        return proc
+
+    def _stop_easyocr_worker(self) -> None:
+        proc = self._easyocr_worker
+        self._easyocr_worker = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+        except Exception as exc:
+            log.debug("EasyOCR worker: ошибка остановки: %s", exc)
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def _easyocr_worker_read(self, image_path: str) -> Optional[str]:
+        if self._easyocr_worker_disabled:
+            return None
+        python = self._easyocr_python()
+        if not python:
+            return None
+        proc = self._easyocr_worker
+        if proc is None or proc.poll() is not None:
+            proc = self._start_easyocr_worker(python, self._easyocr_environment())
+            if proc is None:
+                return None
+        try:
+            proc.stdin.write(os.path.abspath(image_path) + "\n")
+            proc.stdin.flush()
+            answers: queue.Queue = queue.Queue(maxsize=1)
+
+            def read_answer():
+                try:
+                    answers.put(("line", proc.stdout.readline()))
+                except Exception as exc:
+                    answers.put(("error", exc))
+
+            threading.Thread(target=read_answer, name="preop-easyocr-stdout",
+                             daemon=True).start()
+            try:
+                kind, payload = answers.get(timeout=self.EASYOCR_TIMEOUT)
+            except queue.Empty:
+                log.warning("EasyOCR worker: превышен таймаут %s сек (%s)",
+                            self.EASYOCR_TIMEOUT, os.path.basename(image_path))
+                self._stop_easyocr_worker()
+                self._easyocr_worker_disabled = True
+                return None
+            if kind == "error":
+                raise payload
+            line = payload
+            if not line:
+                raise RuntimeError("процесс закрыл канал")
+            response = json.loads(line)
+            if not response.get("ok"):
+                log.warning("EasyOCR worker не прочитал %s: %s",
+                            os.path.basename(image_path), response.get("error"))
+                return ""
+            self.stats["easyocr_worker_pages"] += 1
+            return self._rapidocr_clean_text(str(response.get("text") or ""))
+        except Exception as exc:
+            log.warning("EasyOCR worker недоступен: %s: %s", type(exc).__name__, exc)
+            self._stop_easyocr_worker()
+            self._easyocr_worker_disabled = True
+            return None
+
+    def _easyocr_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
+        """Четвёртое независимое чтение EasyOCR — только для остаточных споров.
+
+        Запускается после PaddleOCR и только когда RapidOCR/Paddle остановлены:
+        модель занимает порядка 1,3 ГБ RSS, поэтому одновременно с другими
+        тяжёлыми OCR-процессами не работает и получает не более 2 страниц.
+        """
+        results: Dict[int, str] = {}
+        if (self._easyocr_unavailable or not page_indices
+                or not self._easyocr_reader_enabled() or not self._easyocr_python()):
+            return results
+        total = len(page_indices)
+        self._emit("log", level="info", stage="ЧЕТВЁРТОЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: EasyOCR проверяет страниц: {total}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="preop-easyocr-") as tmp:
+                for position, index in enumerate(page_indices):
+                    self._activity("EasyOCR — четвёртое чтение", position, total,
+                                   current_page=index + 1,
+                                   message=(f"{self._current_name}: EasyOCR, страница "
+                                            f"{index + 1} ({position + 1}/{total})"))
+                    text = None
+                    try:
+                        pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5))
+                        image_path = os.path.join(tmp, "page-{}.png".format(index + 1))
+                        pix.save(image_path)
+                        del pix
+                        self._limit_rapidocr_image(
+                            image_path, "PREOP_EASYOCR_MAX_SIDE_LEN", 1280)
+                        self._release_unused_memory()
+                        text = self._easyocr_worker_read(image_path)
+                        if text is None:
+                            self._easyocr_unavailable = True
+                            log.info("EasyOCR недоступен — четвёртый читатель пропущен")
+                            break
+                        if text:
+                            results[index] = text
+                        self._activity("EasyOCR — четвёртое чтение", position + 1, total,
+                                       current_page=index + 1,
+                                       message=(f"{self._current_name}: EasyOCR, страница "
+                                                f"{index + 1} проверена"))
+                    except Exception as exc:
+                        log.warning("EasyOCR, страница %s: %s: %s",
+                                    index + 1, type(exc).__name__, exc)
+                    finally:
+                        if text is not None:
+                            # PNG-временник больше не нужен; не держим изображение
+                            # 1280 px до конца пачки страниц.
+                            try:
+                                os.unlink(image_path)
+                            except OSError:
+                                pass
+        except Exception as exc:
+            log.warning("EasyOCR: %s: %s", type(exc).__name__, exc)
+        self._emit("log", level="info" if results else "warning", stage="ЧЕТВЁРТОЕ ЧТЕНИЕ OCR",
+                   message=f"{self._current_name}: EasyOCR прочитал страниц {len(results)} из {total}")
+        return results
+
     def _vlm_candidates(self, pdf, page_indices: List[int]) -> Dict[int, str]:
         """Локальный VLM-аудитор: только при явно настроенном loopback endpoint."""
         results: Dict[int, str] = {}
@@ -1133,7 +1350,7 @@ class TextExtractor:
     def _record_engine_texts(self, doc: ExtractedDoc, index: int,
                              rapid_text: str = "", ocr_text: str = "",
                              paddle_text: str = "", vlm_text: str = "",
-                             mark_rechecked: bool = False) -> bool:
+                             mark_rechecked: bool = False, easy_text: str = "") -> bool:
         """Сохраняет чтения всех дополнительных движков отдельно от Tesseract."""
         page = doc.pages[index]
         if page.source == "text_layer":
@@ -1142,7 +1359,8 @@ class TextExtractor:
             page.engine_texts = {}
         changed = False
         for engine, text in (("rapidocr", rapid_text), ("ocrmypdf", ocr_text),
-                             ("paddleocr", paddle_text), ("vlm", vlm_text)):
+                             ("paddleocr", paddle_text), ("easyocr", easy_text),
+                             ("vlm", vlm_text)):
             clean = (text or "").strip()
             if not clean:
                 continue
@@ -1387,6 +1605,79 @@ class TextExtractor:
         for index, text in results.items():
             if self._record_engine_texts(doc, index, paddle_text=text):
                 changed += 1
+        return changed
+
+    def enrich_easyocr_pages(self, doc: ExtractedDoc, data: bytes,
+                             pages: List[int]) -> int:
+        """Четвёртое чтение EasyOCR только для оставшихся спорных страниц.
+
+        Запускается после PaddleOCR. RapidOCR/PaddleOCR worker к этому моменту
+        уже остановлены; EasyOCR работает в отдельном процессе и получает
+        максимум две страницы. На 1 vCPU это ограничивает и время, и пиковую
+        память (около 1,3 ГБ RSS у процесса EasyOCR).
+        """
+        if (not pages or not self._easyocr_reader_enabled()
+                or self._easyocr_unavailable or not self._easyocr_python()):
+            return 0
+        pending = []
+        for number in pages:
+            index = int(number) - 1
+            if not 0 <= index < len(doc.pages):
+                continue
+            page = doc.pages[index]
+            if (page.source in ("ocr", "none")
+                    and not (page.engine_texts or {}).get("easyocr")):
+                pending.append(index)
+        if not pending:
+            return 0
+        # Тяжёлые OCR-процессы не должны пересекаться по памяти.
+        self._stop_rapidocr_worker()
+        self._stop_paddleocr_worker()
+        self._release_unused_memory()
+        if data[:4] == b"%PDF" and pymupdf:
+            pdf = pymupdf.open(stream=data, filetype="pdf")
+            started = time.perf_counter()
+            try:
+                results = self._easyocr_candidates(pdf, pending)
+            finally:
+                self.stats["easyocr_seconds"] += time.perf_counter() - started
+                self.stats["easyocr_pages"] += len(pending)
+                self._stop_easyocr_worker()
+                self._release_unused_memory()
+                pdf.close()
+            changed = 0
+            for index, text in results.items():
+                if self._record_engine_texts(doc, index, easy_text=text):
+                    changed += 1
+            return changed
+        is_jpeg = data[:3] == b"\xff\xd8\xff"
+        is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
+        if not (is_jpeg or is_png) or pending != [0]:
+            return 0
+        started = time.perf_counter()
+        changed = 0
+        try:
+            with tempfile.TemporaryDirectory(prefix="preop-easyocr-image-") as tmp:
+                try:
+                    from PIL import Image as _EasyImage
+                    image_path = os.path.join(tmp, "page-1.png")
+                    with _EasyImage.open(_io.BytesIO(data)) as image:
+                        image = image.convert("RGB")
+                        image.thumbnail((1280, 1280), _EasyImage.Resampling.LANCZOS)
+                        image.save(image_path, format="PNG")
+                    self._release_unused_memory()
+                    text = self._easyocr_worker_read(image_path)
+                    if text is None:
+                        self._easyocr_unavailable = True
+                    elif self._record_engine_texts(doc, 0, easy_text=text):
+                        changed = 1
+                except Exception as exc:
+                    log.warning("EasyOCR, изображение: %s: %s", type(exc).__name__, exc)
+        finally:
+            self.stats["easyocr_seconds"] += time.perf_counter() - started
+            self.stats["easyocr_pages"] += 1
+            self._stop_easyocr_worker()
+            self._release_unused_memory()
         return changed
 
     def _recheck_image_pages(self, doc: ExtractedDoc, data: bytes, page_indices: List[int]):

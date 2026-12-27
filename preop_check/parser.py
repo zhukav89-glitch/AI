@@ -161,7 +161,7 @@ ANALYTES: Dict[str, Dict] = {
     "аст":          {"rx": r"\b(?:АСТ|AST|ACT|[АA][сc][АA][ТT])\b|аспартатаминотрансфераз", "plaus": (2, 10000)},
     "общий белок":  {"rx": r"общий белок|белок общий", "plaus": (30, 120)},
     "холестерин":   {"rx": r"холестерин", "plaus": (1, 20)},
-    "калий":        {"rx": r"(?:калий|K\+)", "plaus": (1.5, 8.0)},
+    "калий":        {"rx": r"(?:калий|капий|K\+)", "plaus": (1.5, 8.0)},
     "натрий":       {"rx": r"(?:натрий|Na\+)", "plaus": (100, 175)},
     "хлор":         {"rx": r"хлор", "plaus": (80, 130)},
     "ачтв":         {"rx": r"(?:АЧТВ|АПТВ|активированное\s+частичное\s+тромбопластиновое)", "plaus": (10, 150)},
@@ -188,17 +188,17 @@ URINE_ANALYTES: Dict[str, Dict] = {
     "моча: гемоглобин":    {"rx": r"гемоглобин|^\W*кро[вк]ь", "plaus": (0, 1000)},
     "моча: уробилиноген":  {"rx": r"уробилиноген", "plaus": (0, 200)},
     "моча: аскорбиновая кислота": {"rx": r"аскорбинов\w*(?:\s+кислот\w*)?", "plaus": (0, 100)},
-    "моча: нитриты":       {"rx": r"нитрит\w*", "plaus": (0, 100)},
+    "моча: нитриты":       {"rx": r"н[ин]трит\w*", "plaus": (0, 100)},
     "моча: лейкоциты":     {"rx": r"лейкоцит", "plaus": (0, 10000)},
     "моча: эритроциты":    {"rx": r"эритроцит", "plaus": (0, 10000)},
     "моча: эпителиальные клетки": {"rx": r"эпителиальн\w*(?:\s+клетк\w*)?", "plaus": (0, 100)},
     "моча: цилиндры":      {"rx": r"цилиндр", "plaus": (0, 100)},
-    "моча: бактерии":      {"rx": r"бактери", "plaus": (0, 100000)},
+    "моча: бактерии":      {"rx": r"бактер\w*", "plaus": (0, 100000)},
     "моча: соли":          {"rx": r"неорганическ\w+\s+осадок|кристалл\w*", "plaus": (0, 100)},
 }
 # OCR часто печатает «Не» латиницей («He обнаружено») и путает «о» с «с»/«0»
 # («He сбнаружено»); слово бывает обрезано краем ячейки («Не обнаруж»).
-QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р(?:\w{0,3}ж\w*|\b)|отриц\w*\.?|отр\.?(?=\s|$)|"
+QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р(?:\w{0,3}ж\w*|\b)|отр[ицн]\w*\.?|отр\.?(?=\s|$)|"
                             r"[оo]бнаружен[оы]?|положительн(?:о|ый|ая)|следы|норм(?:а|\.)?(?=\s|$|[.,;|])|"
                             r"negative|positive)", re.I)
 NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр", "negative", "неопред", "норм")
@@ -207,7 +207,7 @@ NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр
 def _canon_qual(q: str) -> str:
     """Каноническая запись качественного результата (не меняет смысл)."""
     ql = q.lower().strip()
-    if ql.startswith("отриц"):
+    if ql.startswith("отр"):
         return "отрицательно"
     if ql.startswith("норм"):
         return "норма"
@@ -414,7 +414,7 @@ class DocumentParser:
         """Детерминированные дополнительные чтения страниц (без VLM-советника)."""
         out = []
         for page in doc.pages:
-            for engine in ("rapidocr", "paddleocr", "ocrmypdf"):
+            for engine in ("rapidocr", "paddleocr", "ocrmypdf", "easyocr"):
                 for text in ((page.engine_texts or {}).get(engine) or []):
                     if text:
                         out.append(text)
@@ -940,8 +940,8 @@ class DocumentParser:
                         ("alt2", getattr(page, "alt2_text", None))):
                     if text:
                         readings.append((label, "tesseract", text))
-                for engine in ("rapidocr", "paddleocr", "ocrmypdf"):
-                    family = engine if engine in ("rapidocr", "paddleocr") else "tesseract"
+                for engine in ("rapidocr", "paddleocr", "ocrmypdf", "easyocr"):
+                    family = engine if engine in ("rapidocr", "paddleocr", "easyocr") else "tesseract"
                     for text in ((page.engine_texts or {}).get(engine) or []):
                         if text:
                             readings.append((engine, family, text))

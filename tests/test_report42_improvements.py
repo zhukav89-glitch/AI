@@ -128,7 +128,7 @@ class Report42OCRRecallTests(unittest.TestCase):
         self.assertEqual(vals["моча: pH"].value, 5.5)
         self.assertEqual(vals["моча: удельный вес"].value, 1.015)
         self.assertEqual(vals["моча: эпителиальные клетки"].range_value, (3, 5))
-        self.assertEqual(vals["моча: кетоны"].qualitative, "отр")
+        self.assertEqual(vals["моча: кетоны"].qualitative, "отрицательно")
         verdicts = self.verdicts(docs, {"urine.pdf": ed})
         by = {v.analyte: v for v in verdicts}
         for name in ("моча: pH", "моча: удельный вес", "моча: эпителиальные клетки",
@@ -165,6 +165,53 @@ class Report42OCRRecallTests(unittest.TestCase):
             1, "Клапаны явно состоятельны. Малая подкожная вена проходима. "
                "Глубокие вены проходимы. Явной патологии венозной системы не выявлено.", "ocr", 87.0)])
         self.assertEqual(parser.parse_many("veins.pdf", cont)[0].doc_type, "uzdg")
+
+    def test_easyocr_noisy_labels_are_read_without_silent_confirmation(self):
+        # Типичные ошибки кириллической модели: «Капий», «ннтритов»,
+        # «Отрннательно». Это реальные OCR-варианты, а не исправление значения.
+        easy_bio = ("ГлЮкоза 5.27 4.6-6.4 ммоль/л\n"
+                    "Капий 5.44 3.5 5.3\n"
+                    "Натрий\n147.8 135-148 ммоль/л")
+        parsed = DocumentParser()._parse_lines(easy_bio, ANALYTES, "bio.pdf", 1)
+        self.assertEqual(parsed["калий"].value, 5.44)
+        self.assertEqual(parsed["глюкоза"].value, 5.27)
+        easy_urine = ("Бактернн отр\n"
+                      "Исслсцованнс уроння ннтритов Маuв Отрннательна\n"
+                      "Эрнтроцнты 8-10 10^3/мл")
+        urine = DocumentParser()._parse_lines(easy_urine, URINE_ANALYTES, "urine.pdf", 1)
+        self.assertEqual(urine["моча: нитриты"].qualitative, "отрицательно")
+        self.assertEqual(urine["моча: бактерии"].qualitative, "отрицательно")
+
+    def test_easyocr_fourth_voice_resolves_majority_and_keeps_dissent_visible(self):
+        # Было 3 мнения: Tesseract 5.444 против Rapids/Paddle5.44 -> CHECK.
+        # EasyOCR читает5.44: 3 из4 — строгое большинство, строка подтверждена.
+        verdict = judge_page({
+            "tesseract": ["Калий 5.444 ммоль/л 3.5-5.3"],
+            "rapidocr": ["Калий 5.44 3.5-5.3"],
+            "paddleocr": ["Калий 5.44 3.5-5.3"],
+            "easyocr": ["Капий 5.44 3.5 5.3"],
+        }, ANALYTES)["калий"]
+        self.assertEqual(verdict.status, OK, verdict.reasons)
+        self.assertEqual(verdict.values["easyocr"], "5.44")
+        self.assertTrue(any("большинство 3 из 4" in r for r in verdict.reasons), verdict.reasons)
+        # При равной ничьей 2:2 большинства нет.
+        tie = judge_page({
+            "tesseract": ["Калий 5.444 3.5-5.3"],
+            "rapidocr": ["Калий 5.44 3.5-5.3"],
+            "paddleocr": ["Калий 5.44 3.5-5.3"],
+            "easyocr": ["Калий 5.444 3.5-5.3"],
+        }, ANALYTES)["калий"]
+        self.assertEqual(tie.status, CHECK)
+
+    def test_easyocr_second_voice_confirms_urine_nitrites(self):
+        verdict = judge_page({
+            "tesseract": ["Биоматериал: Моча"],
+            "rapidocr": ["Исследование уровня нитритов в моче\nОтрицательно"],
+            "paddleocr": ["Общий анализ мочи\nЛейкоциты 6-8"],
+            "easyocr": ["Исслсцованнс уроння ннтритов Маuв Отрннательна"],
+        }, URINE_ANALYTES)["моча: нитриты"]
+        self.assertEqual(verdict.status, OK, verdict.reasons)
+        self.assertEqual(verdict.values["easyocr"], "отрицательно")
 
 
 if __name__ == "__main__":

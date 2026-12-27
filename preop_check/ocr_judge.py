@@ -25,6 +25,7 @@ ENGINE_FAMILY = {
     "ocrmypdf": "tesseract",
     "rapidocr": "rapidocr",
     "paddleocr": "paddleocr",
+    "easyocr": "easyocr",
     "vlm": "vlm",
 }
 # VLM — совещательный читатель: может привлечь внимание к расхождению,
@@ -118,7 +119,7 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
     out = {}
     for a, fams in families.items():
         spec, numeric_only = dictionary[a], not a.startswith("моча:")
-        votes, advisory, reasons, errors = {}, {}, [], []
+        votes, advisory, reasons, errors, family_notes = {}, {}, [], [], {}
         for fam, cands in fams.items():
             f = parser._merge_readings(cands, spec["plaus"])
             p = _problems(f, spec, numeric_only)
@@ -131,47 +132,77 @@ def judge_page(readings: Dict[str, List[str]], dictionary: Dict = ANALYTES,
                 continue
             votes[fam] = f
             if len({_key(c) for c in cands if _key(c)}) > 1 and f.readings < 2:
-                reasons.append(f"{fam}: собственные чтения расходятся")
+                family_notes[fam] = f"{fam}: собственные чтения расходятся"
         fs = list(votes.values())
         message = []
         if fs:
+            keys = [_key(f) for f in fs]
+            unique_keys = set(keys)
+            winner, winner_key, support, majority = fs[0], keys[0], [fs[0]], False
+            info = []
             if len(fs) < 2:
                 reasons.append(f"значение дал только {next(iter(votes))}, независимого подтверждения нет")
-            elif len({_key(f) for f in fs}) > 1:
-                reasons.append("движки расходятся: " + " / ".join(f"{k} {_shown(f)}" for k, f in votes.items()))
-            if len({_norm_unit(f.unit) for f in fs if f.unit}) > 1:
-                reasons.append("разные единицы: " + " / ".join(str(f.unit) for f in fs))
-            if numeric_only and a not in PERCENT_OK and any(_norm_unit(f.unit) == "%" for f in fs):
+            elif len(unique_keys) > 1:
+                counts = {}
+                for key_value in keys:
+                    counts[key_value] = counts.get(key_value, 0) + 1
+                # При 3+ независимых семействах большинство (строго больше
+                # половины) может подтвердить величину, даже если один движок
+                # дал иное правдоподобное чтение. Ничья 2:2 и 2 голоса из 4
+                # большинством не считаются; два движка из трёх — считаются.
+                top_key, top_n = max(counts.items(), key=lambda item: item[1])
+                if top_n >= 2 and top_n * 2 > len(fs):
+                    winner_key, majority = top_key, True
+                    support = [f for f in fs if _key(f) == top_key]
+                    winner = support[0]
+                    info.append(
+                        f"движки расходятся; принято большинство {top_n} из {len(fs)}: "
+                        + " / ".join(f"{k} {_shown(f)}" for k, f in votes.items()))
+                else:
+                    reasons.append("движки расходятся: " + " / ".join(
+                        f"{k} {_shown(f)}" for k, f in votes.items()))
+            else:
+                winner_key, support = keys[0], fs
+                # Единогласие считаем подтверждением по прежним правилам.
+                majority = len(fs) >= 2
+            if majority:
+                # Внутреннее расхождение проигравшего семейства уже отражено
+                # в «движки расходятся». Для победившего большинства это veto
+                # только при 2 голосах из 3; три и более поддерживающих
+                # семейства снимают его (например, Tesseract-таблица +
+                # RapidOCR + PaddleOCR + EasyOCR против одного Tesseract-шума).
+                if len(support) < 3:
+                    reasons.extend(note for fam, note in family_notes.items()
+                                   if _key(votes[fam]) == winner_key)
+            else:
+                reasons.extend(family_notes.values())
+            if len({_norm_unit(f.unit) for f in support if f.unit}) > 1:
+                reasons.append("разные единицы: " + " / ".join(str(f.unit) for f in support))
+            if numeric_only and a not in PERCENT_OK and any(_norm_unit(f.unit) == "%" for f in support):
                 reasons.append("единица «%» невозможна для этого показателя")
-            if any(_maybe_lost_comma(f) for f in fs):
-                reasons.append("возможна потеря запятой: " + _shown(fs[0]))
+            if any(_maybe_lost_comma(f) for f in support):
+                reasons.append("возможна потеря запятой: " + _shown(winner))
             for fam, vlm_finding in advisory.items():
-                if _key(vlm_finding) != _key(fs[0]):
+                if _key(vlm_finding) != winner_key:
                     reasons.append(f"{fam}: видит другое — {_shown(vlm_finding)}")
-                if (_norm_unit(vlm_finding.unit) and _norm_unit(fs[0].unit)
-                        and _norm_unit(vlm_finding.unit) != _norm_unit(fs[0].unit)):
+                if (_norm_unit(vlm_finding.unit) and _norm_unit(winner.unit)
+                        and _norm_unit(vlm_finding.unit) != _norm_unit(winner.unit)):
                     reasons.append(f"{fam}: другие единицы — {vlm_finding.unit}")
-            # Внутренняя вариативность одного Tesseract (основной проход
-            # против табличной предобработки) — повод для проверки, но не
-            # вето, когда три независимых семейства уже дали одно значение.
-            # Например, табличный Tesseract + RapidOCR + PaddleOCR = 76,
-            # а основной Tesseract ошибочно прочитал «9810». Два семейства
-            # без третьего по-прежнему оставляют такую строку в «Проверить».
-            if (len(fs) >= 3 and len({_key(f) for f in fs}) == 1):
-                reasons = [r for r in reasons
-                           if "собственные чтения расходятся" not in r]
             status = CHECK if reasons else OK
-            message = reasons + (errors if status != OK else [])
+            message = reasons + info + (errors if status != OK else [])
+            vote_key = winner_key if status == OK else None
         elif advisory:
             status = CHECK
             reasons.append("значение прочитал только VLM-аудитор; требуется независимое подтверждение")
             message = reasons + errors
+            vote_key = None
         else:
             status = ERROR
             message = reasons + errors
+            vote_key = None
         out[a] = Verdict(a, page, status, message,
                          {e: " | ".join(v) for e, v in shown[a].items()}, fname)
-        out[a]._vote = _key(fs[0]) if status == OK else None
+        out[a]._vote = vote_key
     return out
 
 
@@ -269,12 +300,12 @@ def _paddle_could_help(verdict: Verdict) -> bool:
     return False
 
 
-def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
-                           max_pages: int = 0) -> dict:
+def remaining_candidate_pages(docs_by_file: dict, extracted: dict,
+                              max_pages: int = 0, engine: str = "paddleocr") -> dict:
     """Выбрать 1-based страницы с неподтверждёнными/спорными показателями.
 
-    Вызывается после Tesseract и RapidOCR/OCRmyPDF, но до PaddleOCR:
-    PaddleOCR обрабатывает только эти страницы, а не весь пакет сканов.
+    ``engine`` — уже имеющаяся колонка, страницы с которой не отправляем
+    повторно (paddleocr для третьего чтения, easyocr для четвёртого).
     """
     result = {}
     ranked = []
@@ -298,7 +329,7 @@ def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
             page = next((p for p in doc.pages if p.page == page_num), None)
             if page is None or page.source not in ("ocr", "none"):
                 continue
-            if (page.engine_texts or {}).get("paddleocr"):
+            if (page.engine_texts or {}).get(engine):
                 continue
             readings = {
                 "tesseract": [text for text in (
@@ -327,6 +358,23 @@ def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
     return result
 
 
+def paddle_candidate_pages(docs_by_file: dict, extracted: dict,
+                           max_pages: int = 0) -> dict:
+    """Страницы для третьего чтения PaddleOCR среди оставшихся спорных."""
+    return remaining_candidate_pages(docs_by_file, extracted, max_pages, "paddleocr")
+
+
+def easyocr_candidate_pages(docs_by_file: dict, extracted: dict,
+                            max_pages: int = 0) -> dict:
+    """Страницы для последнего чтения EasyOCR: только остаточные споры.
+
+    Вызывается после PaddleOCR и повторного разбора, поэтому не тратит модель
+    на страницы, где значение уже подтверждено. Сортировка — по убыванию
+    числа неразрешённых показателей, с детерминированным разрешением равенства.
+    """
+    return remaining_candidate_pages(docs_by_file, extracted, max_pages, "easyocr")
+
+
 def summary(verdicts: List[Verdict]) -> Dict:
     # Доля подтверждения считается только по показателям основной таблицы.
     # ПТИ/D-димер, которых основной разбор не нашёл, — служебные кандидаты:
@@ -349,8 +397,8 @@ def report_section(verdicts: List[Verdict]) -> str:
     if not verdicts:
         return ""
     header = ("| Файл, стр. | Показатель | Tesseract | RapidOCR | OCRmyPDF | "
-              "PaddleOCR | VLM | Вердикт | Причина |")
-    sep = "|---|---|---|---|---|---|---|---|---|"
+              "PaddleOCR | EasyOCR | VLM | Вердикт | Причина |")
+    sep = "|---|---|---|---|---|---|---|---|---|---|"
     order = {ERROR: 0, CHECK: 1, OK: 2}
 
     def rows(values):
@@ -358,7 +406,7 @@ def report_section(verdicts: List[Verdict]) -> str:
         for v in sorted(values, key=lambda x: order[x.status]):
             cells = [f"{v.file}, {v.page}", v.analyte] + \
                     [v.values.get(e, "—") for e in
-                     ("tesseract", "rapidocr", "ocrmypdf", "paddleocr", "vlm")] + \
+                     ("tesseract", "rapidocr", "ocrmypdf", "paddleocr", "easyocr", "vlm")] + \
                     [v.status, "; ".join(v.reasons) or "—"]
             out.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
         return out
