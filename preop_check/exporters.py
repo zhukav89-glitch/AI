@@ -150,7 +150,7 @@ def export_xls(item: dict) -> bytes:
         ["Направление", item.get("direction", "")],
         ["Операция", item.get("operation", "")],
         ["Анестезия", item.get("anesthesia", "")],
-        ["Дата операции", item.get("surgery_date", "")],
+        ["Дата аудита", item.get("surgery_date", "")],
         ["Сопутствующие патологии", ", ".join(str(x) for x in (request_meta.get("comorbidities") or []))],
         ["Файлов обработано", item.get("file_count", "")],
     ]

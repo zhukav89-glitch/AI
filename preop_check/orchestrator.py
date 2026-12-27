@@ -402,7 +402,7 @@ class Orchestrator:
         self._emit_progress(83, "ПРОВЕРКА РАСПОЗНАВАНИЯ",
                             f"Проверено показателей: {sum(len(d.findings) for d in docs)}")
 
-        # 6. Возраст и дата операции
+        # 6. Возраст и дата аудита (в API/БД поле сохранено как surgery_date)
         surgery_date = self._parse_user_date(surgery_date_str)
         surgery_date_auto = surgery_date is None
         if surgery_date_auto:

@@ -23,7 +23,7 @@ MARKDOWN = """# Предоперационный аудит «ПреОпКонт
 
 ## А. Карточка пациента и исходные условия
 
-- Возраст на дату операции: **43** (пол: не указан)
+- Возраст на дату аудита: **43** (пол: не указан)
 - Направление: **хирургия**
 
 > ⚠️ **Направление не указано** — проверка.
@@ -91,6 +91,8 @@ class ExporterTests(unittest.TestCase):
         self.assertIn("ОАК развернутый (лейкоц. формула, СОЭ)", values)
         self.assertIn("Тестовая операция", values)
         self.assertIn("ОАК (развернутый)", values)
+        self.assertIn("Дата аудита", values)
+        self.assertNotIn("Дата операции", values)
         self.assertTrue(any("Предоперационный аудит" in value for value in values))
 
     @unittest.skipUnless(HAS_DOCX, "python-docx не установлен")

@@ -222,7 +222,7 @@ class CardTextBuilder:
         if days > rule.validity_days:
             self._order(f"{title}: повторить (от {_d(when)}, срок годности {rule.validity_days} дн., прошло {days})")
         elif days < 0:
-            self._check(f"{title}: дата {_d(when)} позже даты операции")
+            self._check(f"{title}: дата {_d(when)} позже даты аудита")
 
     def _date_check(self, title, d):
         if d.exam_date and re.search(r"провер|нескольким чтениям|соседн", d.date_basis or "", re.I):

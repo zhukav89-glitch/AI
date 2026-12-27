@@ -279,7 +279,7 @@ h2{font-size:17px;margin:0}
           (canReadAll ? '<span><b>Пользователь:</b> ' + esc(item.username || '—') + '</span>' : '') +
           '<span><b>Направление:</b> ' + esc(item.direction || '—') + '</span>' +
           '<span><b>Операция:</b> ' + esc(item.operation || '—') + '</span>' +
-          '<span><b>Дата операции:</b> ' + esc(item.surgery_date || '—') + '</span>' +
+                '<span><b>Дата аудита:</b> ' + esc(item.surgery_date || '—') + '</span>' +
         '</div>' +
         '<div class="files">Файлы (' + esc(item.file_count) + '): ' + files + '</div>' +
         '<button type="button" class="secondary" data-report-id="' + esc(item.id) + '">Открыть отчёт</button>';

@@ -5,7 +5,7 @@
 Логика:
 1. Для каждого применимого правила ищем документ соответствующего типа.
 2. Комплектность: Да / Частично (нет обязательных компонентов) / Не найдено.
-3. Срок: дата обследования + validity_days >= дата операции, иначе Просрочено.
+3. Срок: дата обследования + validity_days >= дата аудита, иначе Просрочено.
 4. Значения: сравнение с референсом бланка (приоритет 1) или запасным справочником.
 5. Отдельно: документы вне плана, нераспознанные значения, противоречия.
 """
@@ -295,14 +295,14 @@ def _add_older(status: str, old: Dict[str, date], surgery: Optional[date], valid
 
 def _date_status(exam: Optional[date], surgery: Optional[date], validity_days) -> str:
     if surgery is None:
-        return "Не проверен: дата операции не указана"
+        return "Не проверен: дата аудита не указана"
     if exam is None:
         return "Дата не указана"
     if validity_days is None:
         return "Не регламентирован"
     delta = (surgery - exam).days
     if delta < 0:
-        return f"Дата позже даты операции ({-delta} дн)"
+        return f"Дата позже даты аудита ({-delta} дн)"
     if delta > validity_days:
         return f"Просрочено ({delta} дн > {validity_days})"
     return f"Действует ({delta}/{validity_days} дн)"

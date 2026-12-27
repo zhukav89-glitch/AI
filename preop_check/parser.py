@@ -20,7 +20,7 @@ class PatientCard:
     fio: Optional[str] = None
     birth_date: Optional[date] = None
     sex: Optional[str] = None
-    age: Optional[int] = None          # рассчитывается на дату операции
+    age: Optional[int] = None          # рассчитывается на дату аудита
     age_direct: Optional[int] = None   # "Полных лет" из документа
 
     def to_analytic_dict(self) -> Dict:

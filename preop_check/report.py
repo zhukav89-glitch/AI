@@ -50,18 +50,18 @@ class ReportBuilder:
         L.append("")
         age = card.age if card.age is not None else "не определен"
         sex = card.sex or "не указан"
-        L.append(f"- Возраст на дату операции: **{age}** (пол: {sex})")
+        L.append(f"- Возраст на дату аудита: **{age}** (пол: {sex})")
         L.append(f"- Направление: **{direction or 'не указано'}**")
         L.append(f"- Операция: **{operation or 'не указана'}**")
         L.append(f"- Анестезия: **{anesthesia or 'не указана'}**")
         sd = surgery_date.strftime('%d.%m.%Y') if surgery_date else 'не указана'
         note = " (не указана, принята текущая системная дата)" if surgery_date and surgery_date_auto else ""
-        L.append(f"- Дата операции: **{sd}**{note}")
+        L.append(f"- Дата аудита: **{sd}**{note}")
         if comorbidities:
             L.append(f"- Сопутствующие патологии: **{', '.join(comorbidities)}**")
         if not surgery_date:
-            L.append("> ⚠️ **Дата операции не указана** — сроки годности не проверены. "
-                     "Укажите дату операции для корректной проверки.")
+            L.append("> ⚠️ **Дата аудита не указана** — сроки годности не проверены. "
+                     "Укажите дату аудита для корректной проверки.")
         if not direction:
             L.append("> ⚠️ **Направление не указано** — дополнительные обследования по направлению (2.x) не проверялись.")
         L.append("")
@@ -166,7 +166,7 @@ class ReportBuilder:
         L.append(f"**2. Найдено частично ({len(partial)}):**")
         L.extend(f"- ⚠️ {p}" for p in partial) or ["- отсутствуют"]
         L.append("")
-        L.append(f"**3. Просрочено к дате операции ({len(expired)}):**")
+        L.append(f"**3. Просрочено к дате аудита ({len(expired)}):**")
         L.extend(f"- ❌ {e}" for e in expired) or ["- отсутствуют"]
         L.append("")
         L.append(f"**4. Отклонения от референсов среди подтвержденных значений ({len(deviations)}):**")

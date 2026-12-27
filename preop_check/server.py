@@ -224,7 +224,7 @@ pre{white-space:pre-wrap;font-family:inherit}
 
 <div class="panel">
 <div class="grid">
- <div><label>Дата операции</label><input id="surgeryDate" type="date"></div>
+ <div><label>Дата аудита</label><input id="surgeryDate" type="date"></div>
  <div><label>Направление</label><select id="direction">
    <option value="">— не указано —</option>""" + "".join(
     f'<option>{d}</option>' for d in DIRECTIONS) + """</select></div>
@@ -321,7 +321,7 @@ function mdTable(md){
   return html+'</table>';
 }
 
-// Дата операции по умолчанию — текущая системная дата (можно изменить вручную)
+// Дата аудита по умолчанию — текущая системная дата (можно изменить вручную)
 (function(){const t=new Date();const p=n=>String(n).padStart(2,'0');
   if(!$('surgeryDate').value)$('surgeryDate').value=t.getFullYear()+'-'+p(t.getMonth()+1)+'-'+p(t.getDate());})();
 

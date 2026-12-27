@@ -222,6 +222,10 @@ class TableShowsDocumentDataTests(unittest.TestCase):
         # В столбце «Распознавание» теперь есть источник, а не просто «—».
         self.assertIn("Текстовый слой: не гарантия точности", rows["1.10"])
         self.assertIn("OCR: проверить по оригиналу", rows["1.9"])
+        self.assertIn("- Возраст на дату аудита:", md)
+        self.assertIn("- Дата аудита: **21.12.2026**", md)
+        self.assertIn("**3. Просрочено к дате аудита", md)
+        self.assertNotIn("Дата операции", md)
 
     def test_infection_requirement_partial_when_anti_hcv_not_found(self):
         doc = Document("inf.pdf", doc_type="inf", text=(
