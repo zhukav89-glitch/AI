@@ -108,6 +108,9 @@ class ReportBuilder:
                     if f.recognition.startswith(("Не распознано", "Проверить")):
                         evals.append(f"{f.analyte}: сверить")
                         continue
+                    if getattr(f, "comparator", None):
+                        evals.append(f"{f.analyte}: сверить (пороговое значение)")
+                        continue
                     if f.in_range is True:
                         evals.append(f"{f.analyte}: норма")
                     elif f.in_range is False:

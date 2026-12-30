@@ -8,7 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preop_check"))
 from analyzer import analyze_case
 from doc_summary import infection_summary, urine_culture_summary
-from parser import DocumentParser  # noqa: E402
+from parser import DocumentParser, PatientCard  # noqa: E402
+from report import ReportBuilder  # noqa: E402
 from rules import BASE, DIRECTION, applicable_rules
 from text_extractor import ExtractedDoc, PageText
 from validator import validate_doc, validate_finding
@@ -125,7 +126,8 @@ class Report46ImprovementsTests(unittest.TestCase):
         self.assertEqual(vals["моча: бактерии"].qualitative, "небольшое")
         self.assertEqual(vals["моча: слизь"].qualitative, "небольшое")
         rule = next(r for r in BASE if r.order == "1.2")
-        rr = analyze_case([d], [rule], date(2026, 12, 30)).rule_results[0]
+        analysis = analyze_case([d], [rule], date(2026, 12, 30))
+        rr = analysis.rule_results[0]
         deviations = "\n".join(rr.deviations)
         self.assertIn("эритроциты неизменённые: 450 ВЫШЕ нормы 0–1", deviations)
         self.assertIn("эритроциты изменённые: 50 ВЫШЕ верхней границы 0", deviations)
@@ -134,6 +136,12 @@ class Report46ImprovementsTests(unittest.TestCase):
         no_ref = "\n".join(rr.no_reference)
         self.assertIn("удельный вес: >1,03 (пороговое значение", no_ref)
         self.assertNotIn("удельный вес: норма", deviations)
+        md = ReportBuilder().build_markdown(
+            PatientCard(age=38, sex="Муж"), "урология", "", "", date(2026, 12, 30), [],
+            analysis, [], surgery_date_auto=False,
+        )
+        self.assertIn("моча: удельный вес: сверить (пороговое значение)", md)
+        self.assertNotIn("удельный вес: норма", md)
 
     def test_psa_rule_not_applied_to_man_under_45(self):
         young = {r.order for r in applicable_rules("урология", 38, "Муж", ["тромбозы"])}
