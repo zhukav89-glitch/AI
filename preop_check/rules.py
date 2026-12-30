@@ -67,7 +67,7 @@ DIRECTION = [
     Rule("DIR_2_1_7", "2.1.7", "Осмотр гинеколога (женщины)", "Направление: хирургия и др.", 30,
          doc_types=["gyn"], directions=["хирургия", "урология"], sex="Жен"),
     Rule("DIR_2_2_1", "2.2.1", "ПСА (мужчины старше 45 лет / операции на тазу)", "Направление: урология", 180,
-         doc_types=["psa"], directions=["урология"], sex="Муж"),
+         doc_types=["psa"], directions=["урология"], sex="Муж", age_min=45),
     Rule("DIR_2_2_2", "2.2.2", "Посев мочи (операции на мочевыводящих путях)", "Направление: урология", 30,
          doc_types=["urine_culture"], directions=["урология"]),
     Rule("DIR_2_3_1", "2.3.1", "Мазок на флору", "Направление: гинекология", 14,
@@ -156,12 +156,14 @@ ALL_RULES = BASE + DIRECTION + AGE + PATHOLOGY_RULES
 def applicable_rules(direction: str, age, sex, comorbidities):
     """Базовые + направление + возраст + патологии (каждая отдельной строкой)."""
     direction = (direction or "").strip().lower()
-    out = list(BASE)
-    out += [r for r in DIRECTION if not r.directions or direction in r.directions]
-    if age is not None and age > 60:
-        out += AGE
+    def age_ok(r):
+        return r.age_min is None or (age is not None and age > r.age_min)
+    out = [r for r in BASE if age_ok(r)]
+    out += [r for r in DIRECTION if age_ok(r)
+            and (not r.directions or direction in r.directions)]
+    out += [r for r in AGE if age_ok(r)]
     for c in comorbidities:
-        out += [r for r in PATHOLOGY_RULES if r.comorbidity == c]
+        out += [r for r in PATHOLOGY_RULES if r.comorbidity == c and age_ok(r)]
     if sex:
         s = sex.lower()[:1]
         out = [r for r in out if r.sex is None or r.sex.lower()[:1] == s]

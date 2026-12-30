@@ -304,6 +304,9 @@ class CardTextBuilder:
             negative = bool(f.qualitative and re.match(_NEG + r"|отр|норма", f.qualitative, re.I))
             if _unsure(f) or (f.value is None and not f.qualitative):
                 unsure.append(short)
+            elif getattr(f, "comparator", None):
+                # Порог «>1,030» нельзя трактовать как точное значение нормы.
+                unsure.append(short)
             elif f.in_range is False or (f.qualitative and not f.range_value and not negative):
                 bad.append(f"{short} {f.fmt()} ({_norm(f)})")
             elif f.in_range is None and not negative and not f.value == 0:

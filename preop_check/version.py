@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-VERSION = "1.53"
+VERSION = "1.54"
 _DIR = Path(__file__).resolve().parent
 
 

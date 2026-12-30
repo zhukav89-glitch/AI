@@ -45,7 +45,13 @@ class CaseAnalysis:
 
 
 # Исследования, которые не равны требованию, но о которых врачу стоит знать.
-ALTERNATIVES = {"DIR_2_3_3": ("mammo", "маммография")}
+ALTERNATIVES = {
+    "DIR_2_3_3": ("mammo", "маммография"),
+    # КТ забрюшинного пространства — не УЗИ и не заменяет требование 2.1.5,
+    # но врач должен видеть, что послойное исследование почек/мочеточников
+    # в пакете есть.
+    "DIR_2_1_5": ("kt", "КТ забрюшинного пространства"),
+}
 
 
 def _same_sheet(a: Document, b: Document) -> bool:
@@ -325,6 +331,14 @@ def _check_deviation(f: Finding, rr: RuleResult, fallback: Dict) -> None:
         return
     if f.value is None:
         return
+    if getattr(f, "comparator", None):
+        # «>1,030» — порог метода, а не точное значение. Даже если порог
+        # ниже верхней границы нормы, результат может быть как нормальным,
+        # так и выше; автоматически объявлять его нормой нельзя.
+        msg = f"{f.analyte}: {f.fmt()}"
+        if msg not in rr.no_reference:
+            rr.no_reference.append(msg + " (пороговое значение — оценить по оригиналу)")
+        return
     if f.ref_low is not None or f.ref_high is not None:
         ok = f.in_range
         src = "реф. бланка"
@@ -344,7 +358,13 @@ def _check_deviation(f: Finding, rr: RuleResult, fallback: Dict) -> None:
     hi_s = f"{f.ref_high:g}" if f.ref_high is not None else ""
     if ok is False:
         side = "НИЖЕ" if f.ref_low is not None and f.value < f.ref_low else "ВЫШЕ"
-        rr.deviations.append(f"{f.analyte}: {f.fmt()} {side} нормы {lo_s}–{hi_s} ({src})")
+        if f.ref_low is not None and f.ref_high is not None:
+            where = f"нормы {lo_s}–{hi_s}"
+        elif f.ref_high is not None:
+            where = f"верхней границы {hi_s}"
+        else:
+            where = f"нижней границы {lo_s}"
+        rr.deviations.append(f"{f.analyte}: {f.fmt()} {side} {where} ({src})")
 
 
 def _check_range(f: Finding, rr: RuleResult) -> None:

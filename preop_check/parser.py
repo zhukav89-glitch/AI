@@ -53,6 +53,7 @@ class Finding:
     range_value: Optional[tuple] = None  # осадок мочи: «0-1 в п/зр» -> (0, 1)
     conversion: Optional[str] = None     # пересчет единиц, «было -> стало»
     from_date: Optional[date] = None     # дата бланка, если показатель взят из одного из нескольких
+    comparator: Optional[str] = None     # порог результата: «>», «<», «≥», «≤»
 
     @property
     def in_range(self) -> Optional[bool]:
@@ -72,7 +73,7 @@ class Finding:
         if self.value is None:
             return self.value_raw or "—"
         s = ("%g" % self.value).replace(".", ",")
-        return f"{s} {self.unit or ''}".strip()
+        return f"{self.comparator or ''}{s} {self.unit or ''}".strip()
 
 
 # ----------------------------------------------------------------------------
@@ -95,6 +96,10 @@ DOC_TYPES = {
     "sif":  {"title": "Сифилис",               "terms": {"бледной трепонем": 3, "treponema": 3, "сифилис": 3, "rpr": 2}},
     "ekg":  {"title": "ЭКГ",                   "terms": {"электрокардиограф": 3, "экг": 2}},
     "flg":  {"title": "ФЛГ/рентген грудной клетки", "terms": {"флюорограф": 3, "рентген груд": 3, "флг": 2}},
+    "kt":   {"title": "Компьютерная томография", "terms": {"компьютерная томография": 10, "компьютерной томографии": 10}},
+    "urine_culture": {"title": "Посев мочи на стерильность", "terms": {"посев мочи": 10, "бактериологическое исследование мочи": 8}},
+    "ferritin": {"title": "Ферритин", "terms": {"уровень ферритина": 10, "ферритин": 6}},
+    "b12": {"title": "Витамин B12", "terms": {"витамин b12": 10, "витамин в12": 10}},
     "uzdg": {"title": "УЗДС вен нижних конечностей", "terms": {"дуплексное сканирование вен": 8, "дуплекс": 3, "уздс": 3, "вен нижних": 2}},
     "gyn":  {"title": "Осмотр гинеколога",         "terms": {"врача-акушера-гинеколог": 12, "акушер-гинеколог": 8, "гинеколог": 4}},
     "flora": {"title": "Мазок на флору",          "terms": {"мазок из урогенитальн": 10, "микроскопия мазка": 5,
@@ -179,7 +184,7 @@ ANALYTES: Dict[str, Dict] = {
 # Общий анализ мочи: отдельный словарь, чтобы «гемоглобин в моче» не стал
 # гемоглобином крови. Значение может быть качественным («отрицательно»).
 URINE_ANALYTES: Dict[str, Dict] = {
-    "моча: pH":            {"rx": r"(?:^\W*pH\b|\bpH\b|рН|водородн\w*\s+ионов)", "plaus": (4.0, 9.5)},
+    "моча: pH":            {"rx": r"(?:^\W*pH\b|\bpH\b|рН|водородн\w*\s+ионов|кислотност\w*)", "plaus": (4.0, 9.5)},
     "моча: удельный вес":  {"rx": r"удельный вес|относ\w*\s+плотност", "plaus": (1.000, 1.050)},
     "моча: белок":         {"rx": r"бел(?:ок|ка)", "plaus": (0, 20)},
     "моча: глюкоза":       {"rx": r"глюкоз|^\W*гл\w{1,3}[зж]ог?а\b", "plaus": (0, 60)},
@@ -190,24 +195,29 @@ URINE_ANALYTES: Dict[str, Dict] = {
     "моча: аскорбиновая кислота": {"rx": r"аскорбинов\w*(?:\s+кислот\w*)?", "plaus": (0, 100)},
     "моча: нитриты":       {"rx": r"н[ин]трит\w*", "plaus": (0, 100)},
     "моча: лейкоциты":     {"rx": r"лейкоцит", "plaus": (0, 10000)},
-    "моча: эритроциты":    {"rx": r"эритроцит", "plaus": (0, 10000)},
-    "моча: эпителиальные клетки": {"rx": r"эпителиальн\w*(?:\s+клетк\w*)?", "plaus": (0, 100)},
+    "моча: эритроциты":    {"rx": r"эритроцит", "plaus": (0, 10000), "neg": r"неизмен|изменен"},
+    "моча: эритроциты неизменённые": {"rx": r"эритроцит\w*\s+неизмен\w*", "plaus": (0, 10000)},
+    "моча: эритроциты изменённые": {"rx": r"эритроцит\w*\s+измен\w*", "plaus": (0, 10000)},
+    "моча: эпителиальные клетки": {"rx": r"эпители(?:альн\w*(?:\s+клетк\w*)?|й\w*)", "plaus": (0, 100)},
     "моча: цилиндры":      {"rx": r"цилиндр", "plaus": (0, 100)},
+    "моча: слизь":         {"rx": r"слиз[ьи]", "plaus": (0, 100)},
     "моча: бактерии":      {"rx": r"бактер\w*", "plaus": (0, 100000)},
-    "моча: соли":          {"rx": r"неорганическ\w+\s+осадок|кристалл\w*", "plaus": (0, 100)},
+    "моча: соли":          {"rx": r"неорганическ\w+\s+осадок|кристалл\w*|\bсол(?:и|ей|ь)\b", "plaus": (0, 100)},
 }
 # OCR часто печатает «Не» латиницей («He обнаружено») и путает «о» с «с»/«0»
 # («He сбнаружено»); слово бывает обрезано краем ячейки («Не обнаруж»).
 QUALITATIVE_RX = re.compile(r"([НH][еe]\s*[оoсc0]б\w{1,3}р(?:\w{0,3}ж\w*|\b)|отр[ицн]\w*\.?|отр\.?(?=\s|$)|"
                             r"[оo]бнаружен[оы]?|положительн(?:о|ый|ая)|следы|норм(?:а|\.)?(?=\s|$|[.,;|])|"
-                            r"negative|positive)", re.I)
-NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр", "negative", "неопред", "норм")
+                            r"отсутств\w*|небольшое(?:\s+количество)?|negative|positive)", re.I)
+NEGATIVE_WORDS = ("не обнаруж", "отрицат", "отриц", "отр", "отсутств", "negative", "неопред", "норм")
 
 
 def _canon_qual(q: str) -> str:
     """Каноническая запись качественного результата (не меняет смысл)."""
     ql = q.lower().strip()
     if ql.startswith("отр"):
+        return "отрицательно"
+    if ql.startswith("отсутств"):
         return "отрицательно"
     if ql.startswith("норм"):
         return "норма"
@@ -229,6 +239,9 @@ _CANONICAL_UNITS = {
     "мкмоль/л": "мкмоль/л",
     "г/л": "г/л",
     "г/дл": "г/дл",
+    "мг/л": "мг/л",
+    "нг/мл": "нг/мл",
+    "пг/мл": "пг/мл",
     "ед/л": "ед/л",
     "сек": "сек",
     "%": "%",
@@ -283,8 +296,8 @@ def _parse_date(s: str) -> Optional[date]:
 
 LAB_TYPES = {"oak", "bio", "coag", "elec", "ddim", "psa", "hba1c"}
 # Бланки, которые ЛИС печатает по несколько на одном листе
-PROTOCOL_TYPES = {"echo", "uzi", "uzdg", "bca", "egds", "mammo", "flg"}
-MULTI_BLANK_TYPES = {"oak", "bio", "coag", "oam", "inf", "sif", "ekg", "stool"}
+PROTOCOL_TYPES = {"echo", "uzi", "uzdg", "bca", "egds", "mammo", "flg", "kt"}
+MULTI_BLANK_TYPES = {"oak", "bio", "coag", "oam", "inf", "sif", "ekg", "stool", "ferritin", "b12"}
 CONSULT_RX = re.compile(r"при[её]м\s*\(\s*осмотр|консультаци[яи]\s+врача|"
                         r"осмотр[а]?\s+(?:врача|анестезиолог|терапевт|гинеколог)|протокол\s+осмотра", re.I)
 
@@ -681,6 +694,7 @@ class DocumentParser:
         if d.exam_date is None:
             # порядок важен: дата взятия биоматериала точнее даты поступления в лабораторию
             for label in ("Дата взятия биоматериала", "Дата взятия материала", "Дата взятия образца",
+                           "Дата и время проведения исследования", "Дата готовности результата",
                            "Дата осмотра", "Анализ выполнен", "Дата проведения исследования", "Время исследования",
                            "Дата исследования", "Дата обследования", "Дата выполнения исследования",
                            "Дата выполнения", "Дата получения материала", "Дата взятия",
@@ -708,6 +722,19 @@ class DocumentParser:
             if m:
                 d.exam_date = _parse_date(m.group(1))
                 d.date_basis = "Дата в шапке документа"
+        if d.exam_date is None:
+            # В бланках КЛИНИКА ЭКСПЕРТ дата и время приема материала стоят
+            # отдельной строкой в верхней части без подписи «Дата забора».
+            for line in full.splitlines()[:40]:
+                if re.search(r"рожден|действител|сертификат|лицензи|выдан|готовност", line, re.I):
+                    continue
+                m = re.match(r"^\s*(\d{2})[./](\d{2})[./](\d{4})\s+\d{1,2}:\d{2}", line)
+                if m:
+                    dt = _parse_date(m.group(1) + "." + m.group(2) + "." + m.group(3))
+                    if dt and dt != d.birth_date:
+                        d.exam_date = dt
+                        d.date_basis = "Дата и время в шапке документа"
+                        break
         if d.exam_date is None:
             d.exam_date = self._most_likely_doc_date(full, d.birth_date)
             d.date_basis = "Единственная дата вне служебных полей; проверить" if d.exam_date else "Дата требует проверки"
@@ -761,7 +788,8 @@ class DocumentParser:
                         break
         # 4) несколько бланков ЛИС на одном листе (анализ мочи под заключением ЭКГ,
         #    сифилис + гепатиты + ВИЧ): дополнительные типы по всем чтениям OCR.
-        if doc.source == "ocr" and (d.doc_type is None or d.doc_type in MULTI_BLANK_TYPES):
+        if doc.source in ("ocr", "text_layer") and (
+                d.doc_type is None or d.doc_type in MULTI_BLANK_TYPES):
             # сначала основное чтение: его тип точнее относится к этому бланку
             readings = [unicodedata.normalize("NFKC", t) for p in doc.pages
                         for n, t in (("text", p.text), ("alt", p.alt_text),
@@ -848,8 +876,13 @@ class DocumentParser:
         "stool": r"скрытую\s+кровь|кал\s+на\s+скрыт",
         "grp":  r"группа крови",
         "ekg":  r"электрокардиограф|электрокардио\w{0,3}р[ао]м|(?<!эхо)(?<!эхо-)кардиограмм|\bэкг\b",
-        "flg":  r"флюорограф|рентгенологическ\w*\s+исследован|рентгеногр\w*[^\n]{0,30}(?:грудн|огк)|"
+        "kt":   r"компьютерн\w*\s+томограф\w*|\bкт[-\s]+(?:озабрюшин|забрюшин|почек|мочеточников|брюшной|органов)|"
+                r"компьютерная томография забрюшинного",
+        "flg":  r"флюорограф|рентгенологическ\w*\s+исследован|рентгеногр\w*[^\n]{0,35}(?:грудн|огк|легк)|"
                 r"(?:мскт|\bкт\b|томограф\w*)[^\n]{0,40}(?:грудн|огк)",
+        "urine_culture": r"посев\s+моч\w*|бактериологическ\w*\s+исследован\w*\s+моч",
+        "ferritin": r"(?:уровень\s+)?ферритин\w*",
+        "b12": r"витамин\s*[bв]\s*12",
         "egds": r"фгдс|гастроскоп|эзофагогастродуоденоскопия",
         "echo": r"эхокардиограф",
         "psa":  r"простат-специф|\bпса\b",
@@ -893,6 +926,8 @@ class DocumentParser:
             return "tumor"
         if re.search(r"Интервал\s+(?:PQ|QRS)", full, re.I):
             return "ekg"
+        if re.search(r"(?:компьютерн\w*\s+томограф\w*|мскт|\bкт\b)[^\n]{0,70}(?:грудн|огк)", head, re.I):
+            return "flg"
         best, best_pos = None, None
         for key, pat in cls.HEADER_PATTERNS.items():
             m = re.search(pat, head, re.I)
@@ -1174,12 +1209,13 @@ class DocumentParser:
             f.qualitative = _canon_qual(q.group(1))
             # числовой референс у качественного результата — обычно из соседней строки; не берем
             return f
-        inline = re.match(r"^\s*(-?\d+(?:[.,]\d+)?)(?=[.,]?(?:\s|$|[|%]))", tail)
+        inline = re.match(r"^\s*([<>≤≥]?)\s*(-?\d+(?:[.,]\d+)?)(?=[.,]?(?:\s|$|[|%]))", tail)
         if inline:
             remainder = tail[inline.end():]
             # Не принимать 10^9/л (единицу) или 117-155 (референс) за результат.
             if not re.match(r"\s*(?:\^|[-–]\s*\d)", remainder):
-                f.value_raw = inline.group(1)
+                f.comparator = inline.group(1) or None
+                f.value_raw = inline.group(2)
                 f.value = float(f.value_raw.replace(",", "."))
                 unit = re.search(r"(?<![\w^])(?:ммоль/л|мкмоль/л|г/дл|г/л|ед/л|сек\.?|%|мм/час|кл/мкл|у\.е\.)(?![\d\w])",
                                  remainder, re.I)
@@ -1205,10 +1241,11 @@ class DocumentParser:
                 # одной строкой: «3,35 r/л», «94,4 %», «24,8 cek.». Такие
                 # строки нельзя отбрасывать только потому, что это не чистое
                 # число. Хвост с цифрами (дата, степень 10^9, референс) — не единица.
-                numeric = re.match(r"^\s*(-?\d+(?:[.,]\d+)?)\s*([A-Za-zА-Яа-яЁё%/^.\s]{0,20})$", wl)
-                if numeric and not re.search(r"\d", numeric.group(2) or ""):
-                    value_line = numeric.group(1)
-                    unit_line = (numeric.group(2) or "").strip() or None
+                numeric = re.match(r"^\s*([<>≤≥]?)\s*(-?\d+(?:[.,]\d+)?)\s*([A-Za-zА-Яа-яЁё%/^.\s]{0,20})$", wl)
+                if numeric and not re.search(r"\d", numeric.group(3) or ""):
+                    f.comparator = numeric.group(1) or None
+                    value_line = numeric.group(2)
+                    unit_line = (numeric.group(3) or "").strip() or None
                     continue
                 if analyte.startswith("моча:"):
                     # Микроскопия осадка часто выводится отдельной строкой
@@ -1226,7 +1263,7 @@ class DocumentParser:
                re.match(r"^[a-zA-Zа-яА-ЯёЁ/№^%\d\s.х*-]+$", wl) and not _NUM.match(wl):
                 unit_line = wl
                 continue
-            if (re.search(r"\d\s*[-–]\s*\d|<\s*\d|>\s*\d|Взрослые|нормальные|пограничн", wl)
+            if (re.search(r"\d\s*[-–]\s*\d|<\s*\d|>\s*\d|менее|более|Взрослые|нормальные|пограничн", wl, re.I)
                     or _COLON_REF.search(wl)):
                 ref_line = wl
                 break
@@ -1267,6 +1304,12 @@ class DocumentParser:
         if m:
             return None, float(m.group(1).replace(",", "."))
         m = re.search(r">\s*(\d+(?:[.,]\d+)?)", s)
+        if m:
+            return float(m.group(1).replace(",", ".")), None
+        m = re.search(r"(?:менее|менее\s+чем)\s*(\d+(?:[.,]\d+)?)", s, re.I)
+        if m:
+            return None, float(m.group(1).replace(",", "."))
+        m = re.search(r"более\s*(\d+(?:[.,]\d+)?)", s, re.I)
         if m:
             return float(m.group(1).replace(",", ".")), None
         return None, None

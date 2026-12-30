@@ -307,6 +307,22 @@ def infection_summary(text: str) -> str:
     return "; ".join(parts)
 
 
+def urine_culture_summary(text: str) -> str:
+    """Посев мочи: рост/отсутствие роста микрофлоры (без антибиотикограммы)."""
+    lines = _lines(text)
+    for index, line in enumerate(lines):
+        if not re.search(r"\bрост[ауе]?\b", line, re.I):
+            continue
+        block = " ".join(lines[index:index + 3])
+        if not re.search(r"обнаруж|выдел|выявлен|микроорганизм", block, re.I):
+            continue
+        value = re.sub(r"^\s*\[\s*\d+\s*\]\s*", "", line)
+        if re.search(r"не\s+(?:обнаруж|выявл|выдел)", block, re.I):
+            return "Посев мочи: " + _clean(value or block)
+        return "Посев мочи: " + _clean(value or block) + " (оценить по оригиналу)"
+    return ""
+
+
 def syphilis_summary(text: str) -> str:
     lines = _lines(_clinical_prefix(text))
     parts: List[str] = []
@@ -458,6 +474,7 @@ def generic_summary(text: str) -> str:
 SUMMARY_BY_TYPE = {
     "grp": group_summary,
     "inf": infection_summary,
+    "urine_culture": urine_culture_summary,
     "sif": syphilis_summary,
     "ekg": ecg_summary,
     "ter": therapist_summary,
